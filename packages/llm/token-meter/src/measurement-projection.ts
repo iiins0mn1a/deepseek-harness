@@ -1,4 +1,4 @@
-/** Fixed-size recovery facts; positional attachment prices remain a rebuildable cache. */
+/** Current recovery facts and closed rewind snapshots; positional attachment prices remain a rebuildable cache. */
 import { z } from 'zod'
 import { assembleAssistantStream } from '@deepseek-ai/dsh-llm'
 import type { TokenUsage } from '@deepseek-ai/dsh-llm'
@@ -7,6 +7,7 @@ import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { canonicalHeader } from '@deepseek-ai/dsh-session-store'
 import type { ProjectionDefinition } from '@deepseek-ai/dsh-session-projection'
 import { estimateContent, estimateMessage, ROLE_OVERHEAD } from './estimate.ts'
+import { nextSurfaceLifecycle, resolveRewindSnapshot } from './surface-projection.ts'
 
 const seqSchema = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).transform(SessionSeq)
 const countSchema = z.number()
@@ -21,19 +22,39 @@ const usageFields = z.looseObject({
 // Keep provider fields and optional-property presence exactly as recorded.
 const usageSchema = z.custom<TokenUsage>(value => usageFields.safeParse(value).success)
 
-const measurementStateSchema = z.object({
+const stepStartSchema = z.object({ turn: z.number(), step: z.number() }).strict()
+const anchorSchema = z.object({
   headerSeq: seqSchema.nullable(),
-  stepStart: z.object({ turn: z.number(), step: z.number() }).strict().nullable(),
-  anchor: z.object({
-    headerSeq: seqSchema.nullable(),
-    assistantTokens: countSchema,
-    usage: usageSchema.nullable(),
-  }).strict().nullable(),
+  assistantTokens: countSchema,
+  usage: usageSchema.nullable(),
+}).strict()
+
+const measurementSnapshotValueSchema = z.object({
+  headerSeq: seqSchema.nullable(),
+  stepStart: stepStartSchema.nullable(),
+  anchor: anchorSchema.nullable(),
   invalidSeq: seqSchema.nullable(),
 }).strict()
 
-/** One header reference, one open step, and the latest successful call's usage facts. */
+const measurementSnapshotSchema = z.object({
+  seq: seqSchema,
+  value: measurementSnapshotValueSchema,
+}).strict()
+
+const measurementStateSchema = z.object({
+  headerSeq: seqSchema.nullable(),
+  stepStart: stepStartSchema.nullable(),
+  anchor: anchorSchema.nullable(),
+  invalidSeq: seqSchema.nullable(),
+  openTurn: z.boolean(),
+  openCompaction: z.boolean(),
+  dirty: z.boolean(),
+  snapshots: z.array(measurementSnapshotSchema),
+}).strict()
+
+/** Current header reference, open step, latest usage anchor, and closed rewind snapshots. */
 export type MeasurementState = z.infer<typeof measurementStateSchema>
+type MeasurementSnapshot = z.infer<typeof measurementSnapshotSchema>
 
 /**
  * Advance one measurement prefix without mutating its previous state.
@@ -82,20 +103,71 @@ export function advanceMeasurement(state: MeasurementState, event: SessionEvent)
   }
 }
 
-/** Host-only measurement facts, independent of session and surface length. */
+/** Capture the recovery facts restored by a surface rewind. */
+function snapshotMeasurement(state: MeasurementState, seq: SessionSeq): MeasurementSnapshot {
+  return {
+    seq,
+    value: {
+      headerSeq: state.headerSeq,
+      stepStart: state.stepStart,
+      anchor: state.anchor,
+      invalidSeq: state.invalidSeq,
+    },
+  }
+}
+
+/** Update lifecycle and record a snapshot at the first closed state after a change. */
+function finalizeMeasurement(state: MeasurementState, event: SessionEvent): MeasurementState {
+  let next = state
+  const lifecycle = nextSurfaceLifecycle(state, event)
+  if (lifecycle !== undefined) next = { ...next, ...lifecycle }
+  if (!next.openTurn && !next.openCompaction && (next.dirty || next.snapshots.length === 0)) {
+    next = { ...next, snapshots: [...next.snapshots, snapshotMeasurement(next, event.seq)], dirty: false }
+  }
+  return next
+}
+
+/** Host-only measurement facts plus closed rewind snapshots. */
 export const measurementProjectionDefinition = {
   key: 'tokenMeasurement',
-  stateVersion: 2,
+  stateVersion: 3,
   stateSchema: measurementStateSchema,
-  init: (): MeasurementState => ({ headerSeq: null, stepStart: null, anchor: null, invalidSeq: null }),
+  init: (): MeasurementState => ({
+    headerSeq: null,
+    stepStart: null,
+    anchor: null,
+    invalidSeq: null,
+    openTurn: false,
+    openCompaction: false,
+    dirty: false,
+    snapshots: [],
+  }),
   apply: (state, event) => {
-    if (state.invalidSeq !== null) return state
-    try {
-      return advanceMeasurement(state, event)
-    } catch (_error) {
-      // Retain the first failed position. measure() repeats the calculation there
-      // to report its original error without blocking unrelated projection units.
-      return { ...state, invalidSeq: event.seq }
+    if (event.type === 'session/surface-rewind') {
+      const value = resolveRewindSnapshot(state.snapshots, event.data.throughSeq)
+      if (value === undefined) {
+        throw new Error(`token measurement: rewind throughSeq ${event.data.throughSeq} has no captured state`)
+      }
+      return finalizeMeasurement({
+        ...state,
+        headerSeq: value.headerSeq,
+        stepStart: value.stepStart,
+        anchor: value.anchor,
+        invalidSeq: value.invalidSeq,
+        dirty: true,
+      }, event)
     }
+    let next = state
+    if (state.invalidSeq === null) {
+      try {
+        next = advanceMeasurement(state, event)
+      } catch (_error) {
+        // Retain the first failed position. measure() repeats the calculation there
+        // to report its original error without blocking unrelated projection units.
+        next = { ...state, invalidSeq: event.seq }
+      }
+    }
+    if (next !== state) next = { ...next, dirty: true }
+    return finalizeMeasurement(next, event)
   },
 } satisfies ProjectionDefinition<'tokenMeasurement', MeasurementState>

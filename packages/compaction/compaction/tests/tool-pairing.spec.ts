@@ -141,6 +141,42 @@ describe('tool-pairing boundaries', () => {
     expect(after(session, 'tool/result', 1)).toBe(true)
   })
 
+  it('rebuilds the cache after a surface rewind removes a paired tail', async () => {
+    const session = await createUnpublishedSession(await memoryContext(), { id: brandString<SessionId>('rewind-cache') })
+    session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'go' }], source: { kind: 'user' },
+    }), SURFACE)
+    session.append('assistant/message', {
+      stream: [],
+      turn: 1,
+      step: 1,
+      message: createMessage({
+        role: 'assistant',
+        content: [{ type: 'tool-call', id: brandString<ToolCallId>('cache-call'), name: 'bash', arguments: '{}' }],
+        source: { kind: 'model', provider: 'mock', model: 'mock' },
+      }),
+    }, SURFACE)
+    const result = session.append('tool/result', {
+      turn: 1,
+      step: 1,
+      message: createToolResultMessage({
+        callId: brandString<ToolCallId>('cache-call'),
+        content: [{ type: 'text', text: 'done' }],
+        isError: false,
+      }),
+    }, SURFACE)
+    const tail = session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'tail' }], source: { kind: 'user' },
+    }), SURFACE)
+
+    expect(toolPairingBalancedBefore(session, tail.seq)).toBe(true)
+    const generation = session.surface.replaceGeneration
+    session.rewindSurface(result.seq)
+    expect(session.surface.replaceGeneration).toBe(generation + 1)
+    expect(toolPairingBalancedAfter(session, result.seq)).toBe(true)
+    expect(() => toolPairingBalancedBefore(session, tail.seq)).toThrow(/not found/)
+  })
+
   it('keeps neutral nodes inside an open pair unbalanced and free nodes balanced', async () => {
     const midStep = await createUnpublishedSession(await memoryContext(), { id: brandString<SessionId>('neutral-mid-step') })
     midStep.append('assistant/message', {

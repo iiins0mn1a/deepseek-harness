@@ -477,7 +477,7 @@ describe('contextPressure session projection', () => {
     recordContext(session, 'small', 64_000)
     usageChunk(session, { inputTokens: 42, outputTokens: 2 }, 1, 1)
     const checkpoint = JSON.parse(JSON.stringify(checkpointRowsOf(ctx, session))) as CheckpointRows
-    expect(checkpoint.contextPressure?.ver).toBe(6)
+    expect(checkpoint.contextPressure?.ver).toBe(7)
 
     await meterFiber.dispose()
     expect(ctx.sessionProjections.getProjections(session).values).not.toHaveProperty('contextPressure')
@@ -524,6 +524,57 @@ describe('contextPressure session projection', () => {
     const compacted = pressure(ctx, session)
     expect(compacted.pressureTokens).toBe(900)
     expect(compacted.projectedTokens).toBeLessThan(beforeCompaction!)
+  })
+
+  it('restores pressure, surface pricing, and measurement anchors across repeated and post-compaction rewinds', async () => {
+    const { ctx, session } = await harness()
+    session.append('turn/start', { turn: 1 })
+    const first = appendUser(session, 'the first question')
+    startStep(session, 1, 1)
+    recordContext(session, 'small', 64_000)
+    appendAssistant(session, 'first answer', { inputTokens: 100, outputTokens: 10 }, 1, 1)
+    session.append('step/end', { turn: 1, step: 1 })
+    const firstTarget = session.append('turn/end', { turn: 1, reason: { kind: 'completed' } }).seq
+    const firstPressure = pressure(ctx, session)
+    const firstMeasurement = ctx.tokenMeter.measure(session)
+
+    session.append('turn/start', { turn: 2 })
+    appendUser(session, 'the second question')
+    startStep(session, 2, 1)
+    recordContext(session, 'large', 256_000)
+    appendAssistant(session, 'second answer', { inputTokens: 250, outputTokens: 20 }, 2, 1)
+    session.append('step/end', { turn: 2, step: 1 })
+    const nodes = ctx.tokenMeter.measure(session).nodes
+    const last = nodes[nodes.length - 1]!.seq
+    const shadowed = nodes.filter(node => node.seq >= first && node.seq <= last)
+    const compactionId = brandString<CompactionId>('token-usage-summary')
+    session.append('compaction/start', { compactionId, turn: 2 })
+    appendSummaryMeter(ctx, session, first, last)
+    session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'summary' }], source: { kind: 'test' },
+    }), {
+      surfaceOp: { op: 'replace', startSeq: first, endSeq: last },
+      sourceEventSeqs: shadowed.map(node => node.seq),
+    })
+    session.append('compaction/end', { compactionId, turn: 2 })
+    const secondTarget = session.append('turn/end', { turn: 2, reason: { kind: 'completed' } }).seq
+    const secondPressure = pressure(ctx, session)
+    const secondMeasurement = ctx.tokenMeter.measure(session)
+
+    session.rewindSurface(firstTarget)
+    expect(pressure(ctx, session)).toEqual(firstPressure)
+    const firstRewind = ctx.tokenMeter.measure(session)
+    expect(firstRewind).toEqual({ ...firstMeasurement, logRevision: firstRewind.logRevision })
+
+    session.rewindSurface(secondTarget)
+    expect(pressure(ctx, session)).toEqual(secondPressure)
+    const secondRewind = ctx.tokenMeter.measure(session)
+    expect(secondRewind).toEqual({ ...secondMeasurement, logRevision: secondRewind.logRevision })
+
+    session.rewindSurface(firstTarget)
+    expect(pressure(ctx, session)).toEqual(firstPressure)
+    const repeatedRewind = ctx.tokenMeter.measure(session)
+    expect(repeatedRewind).toEqual({ ...firstMeasurement, logRevision: repeatedRewind.logRevision })
   })
 
   it.each(['start', 'end'] as const)('rejects a shadow claim with a mismatched %s endpoint', async (endpoint) => {

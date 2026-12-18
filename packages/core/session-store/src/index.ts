@@ -383,11 +383,12 @@ export class Session implements SessionInterface {
    * Append a log-only surface rewind to a historical event sequence. The
    * surface fold restores the surface and message-projection state recorded
    * after `throughSeq`, and rejects the append while a turn or compaction is
-   * open.
+   * open or the target falls inside a historical open turn or compaction.
    * @param throughSeq - earlier event sequence whose historical surface becomes current.
    * @returns the committed rewind event.
-   * @throws when `throughSeq` is not an earlier event or the surface fold
-   *   rejects an open turn or compaction.
+   * @throws when `throughSeq` is not an earlier event, falls inside a
+   *   historical open turn or compaction, or the surface fold rejects an open
+   *   turn or compaction.
    */
   rewindSurface(throughSeq: SessionSeq): SessionEvent<'session/surface-rewind'> {
     const target = SessionSeq(throughSeq)

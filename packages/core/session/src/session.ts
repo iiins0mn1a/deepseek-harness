@@ -184,11 +184,14 @@ export interface Session {
    * model message. The fold restores surface membership and message-projection
    * state as of `throughSeq`; later events stay in the log.
    * This is a thin wrapper over `append`: it accepts only an earlier existing
-   * sequence and rejects the append while a turn or compaction is open.
+   * sequence and rejects the append while a turn or compaction is open, or
+   * while the target sequence itself falls inside a historical open turn or
+   * compaction.
    * @param throughSeq - earlier event sequence whose historical surface becomes current.
    * @returns the committed surface-rewind event.
    * @throws when `throughSeq` does not name an earlier event, the log has an
-   *   open turn or compaction, or the historical surface cannot be restored.
+   *   open turn or compaction, the target is inside such a historical
+   *   interval, or the historical surface cannot be restored.
    */
   rewindSurface(throughSeq: SessionSeq): SessionEvent<'session/surface-rewind'>
 

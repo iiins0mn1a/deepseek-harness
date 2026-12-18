@@ -430,11 +430,12 @@ export interface SessionEventMap {
    * Restores the model-visible surface to the state recorded after
    * `throughSeq`. This is a required core log-only event: it produces no
    * message, carries no `surfaceOp` or `sourceEventSeqs`, and is accepted only
-   * while no turn or compaction is open. The fold restores surface membership
-   * and message-projection state as of `throughSeq`; later events remain in
-   * the log. A message-projection event after `throughSeq` no longer affects
-   * the current surface until a later rewind targets a sequence at or after it.
-   * Use {@link Session.rewindSurface} to append it.
+   * while no turn or compaction is open. The target `throughSeq` must also not
+   * fall inside a historical open turn or compaction. The fold restores surface
+   * membership and message-projection state as of `throughSeq`; later events
+   * remain in the log. A message-projection event after `throughSeq` no longer
+   * affects the current surface until a later rewind targets a sequence at or
+   * after it. Use {@link Session.rewindSurface} to append it.
    */
   'session/surface-rewind': { throughSeq: SessionSeq }
 }

@@ -33,6 +33,75 @@ export interface SurfaceTokensFold {
   readonly claim: ShadowPriceClaim | undefined
 }
 
+/** Open turn and compaction state used to record rewindable surface snapshots. */
+export interface SurfaceLifecycle {
+  /** Whether a turn/start has no matching turn/end yet. */
+  readonly openTurn: boolean
+  /** Whether a compaction/start has no matching compaction/end or end-seed yet. */
+  readonly openCompaction: boolean
+}
+
+/**
+ * Advance the open turn and compaction state for one committed event.
+ * @param state - open state before the event.
+ * @param event - committed session event.
+ * @returns updated state, or undefined when the event does not change it.
+ */
+export function nextSurfaceLifecycle(
+  state: SurfaceLifecycle,
+  event: SessionEvent,
+): SurfaceLifecycle | undefined {
+  const type: string = event.type
+  switch (type) {
+    case 'turn/start':
+      return state.openTurn ? undefined : { ...state, openTurn: true }
+    case 'turn/end':
+      return state.openTurn ? { ...state, openTurn: false } : undefined
+    case 'compaction/start':
+      return state.openCompaction ? undefined : { ...state, openCompaction: true }
+    case 'compaction/end':
+    case 'session/end-seed':
+      return state.openCompaction ? { ...state, openCompaction: false } : undefined
+    default:
+      return undefined
+  }
+}
+
+/** One state snapshot recorded at a closed event for a later surface rewind. */
+export interface RewindSnapshot<T> {
+  /** Event sequence after which the value was recorded. */
+  readonly seq: SessionSeq
+  /** Fold state at that sequence. */
+  readonly value: T
+}
+
+/**
+ * Find the state after the latest closed event at or before a rewind target.
+ * @param snapshots - recorded snapshots in ascending sequence order.
+ * @param throughSeq - inclusive rewind target.
+ * @returns the latest recorded value, or undefined when no snapshot precedes the target.
+ */
+export function resolveRewindSnapshot<T>(
+  snapshots: readonly RewindSnapshot<T>[],
+  throughSeq: SessionSeq,
+): T | undefined {
+  let low = 0
+  let high = snapshots.length - 1
+  let found: T | undefined
+  while (low <= high) {
+    const middle = Math.floor((low + high) / 2)
+    const snapshot = snapshots[middle]
+    if (snapshot === undefined) break
+    if (snapshot.seq <= throughSeq) {
+      found = snapshot.value
+      low = middle + 1
+    } else {
+      high = middle - 1
+    }
+  }
+  return found
+}
+
 /**
  * Fold one committed event onto a running surface-token total.
  *
@@ -55,6 +124,8 @@ export function foldSurfaceProjection(
   claim: ShadowPriceClaim | undefined,
   event: SessionEvent,
 ): SurfaceTokensFold {
+  // A rewind restores prior totals from the caller's snapshot. No claim survives it.
+  if (event.type === 'session/surface-rewind') return { deltaTokens: 0, claim: undefined }
   if (event.type === 'compaction/summary' || event.type === 'compaction/prune') {
     const { shadowedRange, shadowedTokenCount } = event.data
     return {

@@ -66,6 +66,27 @@ const inputWithId = (id: string): Row => ({
   ...row('user/message', { id, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: id }] }),
   surfaceOp: 'append',
 })
+const turnsWithCompaction = (): Row[] => [
+  row('turn/start', { turn: 1 }), inputWithId('input'),
+  row('turn/end', { turn: 1, reason: { kind: 'completed' } }),
+  row('turn/start', { turn: 2 }), inputWithId('input-2'),
+  row('compaction/start', { compactionId: 'c2', sourceCommandId: 'cmd2', turn: 2 }),
+  row('compaction/summary', {
+    compactionId: 'c2', sourceCommandId: 'cmd2', summary: [{ type: 'text', text: 'summary' }],
+    shadowedRange: { start: 1, end: 4 }, shadowedSeqs: [1, 4], shadowedTokenCount: 1, provider: 'mock', model: 'mock',
+  }),
+  {
+    ...row('user/message', {
+      id: 'checkpoint-2', role: 'user',
+      source: { kind: 'compact-checkpoint', compactionId: 'c2', sourceCommandId: 'cmd2' },
+      content: [{ type: 'text', text: 'summary' }],
+    }),
+    surfaceOp: { op: 'replace', startSeq: 1, endSeq: 4 },
+    sourceEventSeqs: [1, 4, 5, 6],
+  },
+  row('compaction/end', { compactionId: 'c2', sourceCommandId: 'cmd2', turn: 2 }),
+  row('turn/end', { turn: 2, reason: { kind: 'completed' } }),
+]
 const change = (rows: Row[], index: number, data: Record<string, unknown>): Row[] =>
   rows.map((candidate, i) => i === index ? { ...candidate, data: { ...candidate.data, ...data } } : candidate)
 const retry = (changes: Record<string, unknown> = {}) => row('llm/retry', { ...step, retryId: 'retry', retry: 1, provider: 'mock', policyKey: 'policy', ...changes })
@@ -128,44 +149,74 @@ describe('mandatory V4 lifecycle restoration', () => {
 })
 
 describe('V4 surface rewind relationships', () => {
-  it('restores a pre-compaction surface and accepts earlier and later historical targets', () => {
-    expect(reopen(ctx, [...compact(), rewind(1)]).messages.map(message => message.id)).toEqual(['input'])
-    expect(reopen(ctx, [...compact(), rewind(1), rewind(4)]).messages.map(message => message.id)).toEqual(['checkpoint'])
-    expect(reopen(ctx, [...compact(), rewind(1), rewind(4), rewind(0)]).messages).toEqual([])
-    expect(reopen(ctx, [...compact(), rewind(1), rewind(4), rewind(0), rewind(1)]).messages.map(message => message.id))
+  it('restores a pre-compaction surface at closed targets and moves between earlier and later targets', () => {
+    expect(reopen(ctx, [...turnsWithCompaction(), rewind(2)]).messages.map(message => message.id)).toEqual(['input'])
+    expect(reopen(ctx, [...turnsWithCompaction(), rewind(2), rewind(9)]).messages.map(message => message.id))
+      .toEqual(['checkpoint-2'])
+    expect(reopen(ctx, [...turnsWithCompaction(), rewind(2), rewind(9), rewind(2)]).messages.map(message => message.id))
       .toEqual(['input'])
   })
 
-  it('continues after a rewind with a new turn and compaction, then restores a post-rewind target', () => {
+  it('continues after a rewind with a new turn and compaction, then restores a later closed target', () => {
     const rows = [
-      ...compact(),
-      rewind(1),
-      row('turn/start', { turn: 2 }),
-      inputWithId('input-2'),
+      ...turnsWithCompaction(),
+      rewind(2),
+      row('turn/start', { turn: 3 }),
+      inputWithId('input-3'),
     ]
     const compactionStartSeq = rows.length
-    rows.push(row('compaction/start', { compactionId: 'c2', sourceCommandId: 'cmd2', turn: 2 }))
+    rows.push(row('compaction/start', { compactionId: 'c3', sourceCommandId: 'cmd3', turn: 3 }))
     const summarySeq = rows.length
     rows.push(row('compaction/summary', {
-      compactionId: 'c2', sourceCommandId: 'cmd2', summary: [{ type: 'text', text: 'summary 2' }],
-      shadowedRange: { start: 1, end: 9 }, shadowedSeqs: [1, 9], shadowedTokenCount: 1, provider: 'mock', model: 'mock',
+      compactionId: 'c3', sourceCommandId: 'cmd3', summary: [{ type: 'text', text: 'summary 3' }],
+      shadowedRange: { start: 1, end: 12 }, shadowedSeqs: [1, 12], shadowedTokenCount: 1, provider: 'mock', model: 'mock',
     }))
     rows.push({
       ...row('user/message', {
-        id: 'checkpoint-2', role: 'user',
-        source: { kind: 'compact-checkpoint', compactionId: 'c2', sourceCommandId: 'cmd2' },
-        content: [{ type: 'text', text: 'summary 2' }],
+        id: 'checkpoint-3', role: 'user',
+        source: { kind: 'compact-checkpoint', compactionId: 'c3', sourceCommandId: 'cmd3' },
+        content: [{ type: 'text', text: 'summary 3' }],
       }),
-      surfaceOp: { op: 'replace', startSeq: 1, endSeq: 9 },
-      sourceEventSeqs: [1, 9, compactionStartSeq, summarySeq],
+      surfaceOp: { op: 'replace', startSeq: 1, endSeq: 12 },
+      sourceEventSeqs: [1, 12, compactionStartSeq, summarySeq],
     })
-    rows.push(row('compaction/end', { compactionId: 'c2', sourceCommandId: 'cmd2', turn: 2 }))
-    rows.push(row('turn/end', { turn: 2, reason: { kind: 'completed' } }))
-    rows.push(rewind(9))
-    expect(reopen(ctx, rows).messages.map(message => message.id)).toEqual(['input', 'input-2'])
+    rows.push(row('compaction/end', { compactionId: 'c3', sourceCommandId: 'cmd3', turn: 3 }))
+    rows.push(row('turn/end', { turn: 3, reason: { kind: 'completed' } }))
+    rows.push(rewind(17))
+    expect(reopen(ctx, rows).messages.map(message => message.id)).toEqual(['checkpoint-3'])
   })
 
-  it('rejects a non-earlier target and an open turn or compaction', () => {
+  it('rejects targets inside historical open turns and compactions', () => {
+    expect(() => reopen(ctx, [...turnsWithCompaction(), rewind(1)]))
+      .toThrow(/surface rewind throughSeq is inside an open turn/)
+    expect(() => reopen(ctx, [...turnsWithCompaction(), rewind(0)]))
+      .toThrow(/surface rewind throughSeq is inside an open turn/)
+    const standalone = [
+      input(),
+      row('compaction/start', { compactionId: 'c', sourceCommandId: 'cmd', turn: null }),
+      row('compaction/summary', {
+        compactionId: 'c', sourceCommandId: 'cmd', summary: [{ type: 'text', text: 'summary' }],
+        shadowedRange: { start: 0, end: 0 }, shadowedSeqs: [0], shadowedTokenCount: 1, provider: 'mock', model: 'mock',
+      }),
+      {
+        ...row('user/message', {
+          id: 'checkpoint', role: 'user',
+          source: { kind: 'compact-checkpoint', compactionId: 'c', sourceCommandId: 'cmd' },
+          content: [{ type: 'text', text: 'summary' }],
+        }),
+        surfaceOp: { op: 'replace', startSeq: 0, endSeq: 0 },
+        sourceEventSeqs: [0, 1, 2],
+      },
+      row('compaction/end', { compactionId: 'c', sourceCommandId: 'cmd', turn: null }),
+    ]
+    expect(() => reopen(ctx, [...standalone, rewind(1)]))
+      .toThrow(/surface rewind throughSeq is inside an open compaction/)
+    expect(() => reopen(ctx, [...standalone, rewind(2)]))
+      .toThrow(/surface rewind throughSeq is inside an open compaction/)
+    expect(reopen(ctx, [...standalone, rewind(4)]).messages.map(message => message.id)).toEqual(['checkpoint'])
+  })
+
+  it('rejects a non-earlier target and a currently open turn or compaction', () => {
     expect(() => reopen(ctx, [...compact(), rewind(7)])).toThrow(/surface rewind throughSeq must name an earlier event/)
     expect(() => reopen(ctx, [...compact(), rewind(99)])).toThrow(/surface rewind throughSeq must name an earlier event/)
     expect(() => reopen(ctx, [...compact(), rewind(-1)])).toThrow()
@@ -307,7 +358,7 @@ describe('V4 protected system surface and malformed relationship inputs', () => 
       ...begin(), system(), input(), ...end(),
       row('turn/start', { turn: 2 }), row('step/start', { turn: 2, step: 1 }), replacement,
       row('step/end', { turn: 2, step: 1 }), row('turn/end', { turn: 2, reason: { kind: 'completed' } }),
-      rewind(2),
+      rewind(5),
       row('turn/start', { turn: 3 }),
       row('compaction/start', { compactionId: 'c', sourceCommandId: 'cmd', turn: 3 }),
       row('compaction/summary', {

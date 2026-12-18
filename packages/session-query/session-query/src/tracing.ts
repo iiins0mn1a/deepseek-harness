@@ -212,7 +212,7 @@ function analyzeEventLog(
       time: event.time,
       surface: current.has(event.seq)
         ? 'current'
-        : replacedBy.has(event.seq) ? 'shadowed' : 'log-only',
+        : isSurfaceEvent(event) ? 'shadowed' : 'log-only',
     })),
     replacedBy,
     replacedEventSeqs,

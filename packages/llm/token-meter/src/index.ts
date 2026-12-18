@@ -35,19 +35,33 @@ import type { ContextPressureState } from './usage-projection.ts'
 import { estimateMessage, estimateToolsTokens } from './estimate.ts'
 import { advanceMeasurement, measurementProjectionDefinition } from './measurement-projection.ts'
 import type { MeasurementState } from './measurement-projection.ts'
-import { commitSurfaceTokens, planSurfaceTokens } from './surface-fold.ts'
-import type { MeterSurfaceNode } from './surface-fold.ts'
+import { commitSurfaceTokens, planSurfaceTokens, restoreSurfaceTokens, snapshotSurfaceTokens } from './surface-fold.ts'
+import type { MeterSurfaceNode, SurfaceTokensSnapshot } from './surface-fold.ts'
+import { nextSurfaceLifecycle, resolveRewindSnapshot } from './surface-projection.ts'
+import type { RewindSnapshot } from './surface-projection.ts'
 import { priceSurface } from './route-pricing.ts'
 
 export type * from './types.ts'
 
-/** Rebuildable positional prices, excluded from projection checkpoints. */
+/** Positional prices and anchors captured at a closed event for a later rewind. */
+interface ReplaySurfaceSnapshot {
+  readonly surface: SurfaceTokensSnapshot
+  readonly header: { seq: SessionSeqType | null; value: EpochHeader } | undefined
+  readonly anchorHeader: { seq: SessionSeqType | null; value: EpochHeader } | undefined
+  readonly anchorNodes: readonly MeterSurfaceNode[]
+}
+
+/** Rebuildable positional prices and snapshots, excluded from projection checkpoints. */
 interface ReplayState {
   consumedEvents: SessionLogOffsetType
   surface: MeterSurfaceNode[]
   header: { seq: SessionSeqType | null; value: EpochHeader } | undefined
   anchorHeader: { seq: SessionSeqType | null; value: EpochHeader } | undefined
   anchorNodes: readonly MeterSurfaceNode[]
+  openTurn: boolean
+  openCompaction: boolean
+  dirty: boolean
+  snapshots: RewindSnapshot<ReplaySurfaceSnapshot>[]
   /** Preserve synchronous construction-time reads before registration completes. */
   pendingMeasurement: MeasurementState
 }
@@ -236,6 +250,10 @@ export class TokenMeter extends Service {
         header: undefined,
         anchorHeader: undefined,
         anchorNodes: [],
+        openTurn: false,
+        openCompaction: false,
+        dirty: false,
+        snapshots: [],
         pendingMeasurement: measurementProjectionDefinition.init(),
       }
       this.states.set(session, state)
@@ -269,26 +287,68 @@ export class TokenMeter extends Service {
     return { prices: state, measurement: projected ?? state.pendingMeasurement }
   }
 
-  /** Update only discardable positional prices and the pre-assistant view. */
+  /** Update discardable positional prices, the pre-assistant view, and closed rewind snapshots. */
   private _foldEvent(state: ReplayState, event: SessionEvent): void {
-    if (event.type === 'request/header') state.header = { seq: event.seq, value: canonicalHeader(event.data.header) }
-    if (event.type === 'image/offload') {
-      const offloaded = new Map(event.data.targets.map(target => [target.seq, new Set(target.imageIndexes)]))
-      state.surface = state.surface.map((node) => {
-        const indexes = offloaded.get(node.seq)
-        if (indexes === undefined) return node
-        return {
-          ...node,
-          images: node.images.map((image, index) => (indexes.has(index) ? { ...image, offloaded: true as const } : image)),
+    if (event.type === 'session/surface-rewind') {
+      const snapshot = resolveRewindSnapshot(state.snapshots, event.data.throughSeq)
+      if (snapshot === undefined) {
+        throw new Error(`token meter: rewind throughSeq ${event.data.throughSeq} has no captured surface state`)
+      }
+      state.surface = restoreSurfaceTokens(snapshot.surface)
+      state.header = snapshot.header
+      state.anchorHeader = snapshot.anchorHeader
+      state.anchorNodes = [...snapshot.anchorNodes]
+      state.dirty = true
+    } else {
+      if (event.type === 'request/header') {
+        state.header = { seq: event.seq, value: canonicalHeader(event.data.header) }
+        state.dirty = true
+      }
+      if (event.type === 'image/offload') {
+        const offloaded = new Map(event.data.targets.map(target => [target.seq, new Set(target.imageIndexes)]))
+        let changed = false
+        const surface = state.surface.map((node) => {
+          const indexes = offloaded.get(node.seq)
+          if (indexes === undefined) return node
+          changed = true
+          return {
+            ...node,
+            images: node.images.map((image, index) => (indexes.has(index) ? { ...image, offloaded: true as const } : image)),
+          }
+        })
+        if (changed) {
+          state.surface = surface
+          state.dirty = true
         }
+      }
+      const plan = isSurfaceEvent(event) ? planSurfaceTokens(state.surface, event) : undefined
+      if (event.type === 'assistant/message') {
+        state.anchorNodes = [...state.surface]
+        state.anchorHeader = state.header
+        state.dirty = true
+      }
+      if (plan !== undefined) {
+        commitSurfaceTokens(state.surface, plan)
+        state.dirty = true
+      }
+    }
+    const lifecycle = nextSurfaceLifecycle(state, event)
+    if (lifecycle !== undefined) {
+      state.openTurn = lifecycle.openTurn
+      state.openCompaction = lifecycle.openCompaction
+    }
+    if (!state.openTurn && !state.openCompaction && (state.dirty || state.snapshots.length === 0)) {
+      state.snapshots.push({
+        seq: event.seq,
+        value: {
+          surface: snapshotSurfaceTokens(state.surface),
+          header: state.header,
+          anchorHeader: state.anchorHeader,
+          anchorNodes: [...state.anchorNodes],
+        },
       })
+      state.dirty = false
     }
-    const plan = isSurfaceEvent(event) ? planSurfaceTokens(state.surface, event) : undefined
-    if (event.type === 'assistant/message') {
-      state.anchorNodes = [...state.surface]
-      state.anchorHeader = state.header
-    }
-    if (plan !== undefined) commitSurfaceTokens(state.surface, plan)
   }
 }
 

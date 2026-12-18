@@ -9,7 +9,11 @@ import { SessionSeq } from '@deepseek-ai/dsh-session'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import type { ProjectionDefinition } from '@deepseek-ai/dsh-session-projection'
 import type { ContextPressureProjection, TokenUsageProjection } from './projection.ts'
-import { foldSurfaceProjection } from './surface-projection.ts'
+import {
+  foldSurfaceProjection,
+  nextSurfaceLifecycle,
+  resolveRewindSnapshot,
+} from './surface-projection.ts'
 
 const zeroBuckets = (): TokenUsageProjection => ({
   uncachedInputTokens: 0,
@@ -86,6 +90,18 @@ function usageOf(event: SessionEvent): TokenUsage | undefined {
 }
 
 /** The context-pressure state schema and source of its inferred type. */
+const contextPressureSnapshotValueSchema = z.object({
+  contextWindow: z.number().int().positive().optional(),
+  pressureTokens: z.number().int().nonnegative().optional(),
+  surfaceTokens: z.number().int().nonnegative(),
+  sampledSurfaceTokens: z.number().int().nonnegative().optional(),
+}).strict()
+
+const contextPressureSnapshotSchema = z.object({
+  seq: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).transform(SessionSeq),
+  value: contextPressureSnapshotValueSchema,
+}).strict()
+
 const contextPressureStateSchema = z.object({
   contextWindow: z.number().int().positive().optional(),
   pressureTokens: z.number().int().nonnegative().optional(),
@@ -96,10 +112,39 @@ const contextPressureStateSchema = z.object({
     end: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).transform(SessionSeq),
     tokens: z.number().int().nonnegative(),
   }).optional(),
+  openTurn: z.boolean(),
+  openCompaction: z.boolean(),
+  dirty: z.boolean(),
+  snapshots: z.array(contextPressureSnapshotSchema),
 }).strict()
 
 /** Host fold state for provider pressure and surface adjustments. */
 export type ContextPressureState = z.infer<typeof contextPressureStateSchema>
+type ContextPressureSnapshot = z.infer<typeof contextPressureSnapshotSchema>
+
+/** Capture the pressure fields restored by a surface rewind. */
+function snapshotContextPressure(state: ContextPressureState, seq: SessionSeq): ContextPressureSnapshot {
+  return {
+    seq,
+    value: {
+      surfaceTokens: state.surfaceTokens,
+      ...state.contextWindow === undefined ? {} : { contextWindow: state.contextWindow },
+      ...state.pressureTokens === undefined ? {} : { pressureTokens: state.pressureTokens },
+      ...state.sampledSurfaceTokens === undefined ? {} : { sampledSurfaceTokens: state.sampledSurfaceTokens },
+    },
+  }
+}
+
+/** Update lifecycle and record a snapshot at the first closed state after a change. */
+function finalizeContextPressure(state: ContextPressureState, event: SessionEvent): ContextPressureState {
+  let next = state
+  const lifecycle = nextSurfaceLifecycle(state, event)
+  if (lifecycle !== undefined) next = { ...next, ...lifecycle }
+  if (!next.openTurn && !next.openCompaction && (next.dirty || next.snapshots.length === 0)) {
+    next = { ...next, snapshots: [...next.snapshots, snapshotContextPressure(next, event.seq)], dirty: false }
+  }
+  return next
+}
 
 /**
  * Token-meter's session projection unit.
@@ -158,20 +203,42 @@ export const tokenUsageProjectionDefinition = {
  * therefore carries a running surface total alongside it and publishes
  * `projectedTokens` — the sample plus the surface's signed movement since it
  * was taken — so occupancy answers for the next request rather than the last
- * one. The total rides {@link foldSurfaceProjection}, so the state stays O(1)
- * and a replacement shrinks it by its logged shadow price. A replacement
- * without a claim preserves the previous total. A usage sample is stamped
- * BEFORE the same event joins the surface, so an `assistant/message` anchors
- * against the surface its own request saw.
+ * one. The total rides {@link foldSurfaceProjection}, so a replacement shrinks
+ * it by its logged shadow price. A replacement without a claim preserves the
+ * previous total. A usage sample is stamped BEFORE the same event joins the
+ * surface, so an `assistant/message` anchors against the surface its own
+ * request saw. Each closed surface change also records a rewind snapshot of
+ * the fields above, so snapshot memory grows with closed surface changes.
  */
 export const contextPressureProjectionDefinition = {
   key: 'contextPressure',
-  stateVersion: 6,
+  stateVersion: 7,
   stateSchema: contextPressureStateSchema,
-  init: () => ({ surfaceTokens: 0 }),
+  init: () => ({ surfaceTokens: 0, openTurn: false, openCompaction: false, dirty: false, snapshots: [] }),
   apply: (state, event) => {
+    if (event.type === 'session/surface-rewind') {
+      const value = resolveRewindSnapshot(state.snapshots, event.data.throughSeq)
+      if (value === undefined) {
+        throw new Error(`context pressure: rewind throughSeq ${event.data.throughSeq} has no captured surface state`)
+      }
+      const {
+        contextWindow: _contextWindow,
+        pressureTokens: _pressureTokens,
+        sampledSurfaceTokens: _sampledSurfaceTokens,
+        claim: _claim,
+        ...rest
+      } = state
+      return finalizeContextPressure({
+        ...rest,
+        surfaceTokens: value.surfaceTokens,
+        ...value.contextWindow === undefined ? {} : { contextWindow: value.contextWindow },
+        ...value.pressureTokens === undefined ? {} : { pressureTokens: value.pressureTokens },
+        ...value.sampledSurfaceTokens === undefined ? {} : { sampledSurfaceTokens: value.sampledSurfaceTokens },
+        dirty: true,
+      }, event)
+    }
     const fold = foldSurfaceProjection(state.claim, event)
-    let next = state
+    let next: ContextPressureState = state
     if (event.type === 'request/context') {
       const contextWindow = event.data.contextWindow
       if (contextWindow !== state.contextWindow) {
@@ -195,9 +262,12 @@ export const contextPressureProjectionDefinition = {
     }
     // A defined fold.claim is always freshly built, so presence decides claim
     // bookkeeping: no claim before or after this event leaves `next` as is.
-    if (state.claim === undefined && fold.claim === undefined) return next
-    const { claim: _expired, ...withoutClaim } = next
-    return fold.claim === undefined ? withoutClaim : { ...withoutClaim, claim: fold.claim }
+    if (state.claim !== undefined || fold.claim !== undefined) {
+      const { claim: _expired, ...withoutClaim } = next
+      next = fold.claim === undefined ? withoutClaim : { ...withoutClaim, claim: fold.claim }
+    }
+    if (next !== state) next = { ...next, dirty: true }
+    return finalizeContextPressure(next, event)
   },
   wire: {
     viewSchema: pressureSchema,

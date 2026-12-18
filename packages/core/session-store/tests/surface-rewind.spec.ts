@@ -75,6 +75,10 @@ function turnStart(seq: number, turn: number): SessionEvent<'turn/start'> {
   return { type: 'turn/start', seq: SessionSeq(seq), time: seq, data: { turn } }
 }
 
+function turnEnd(seq: number, turn: number): SessionEvent<'turn/end'> {
+  return { type: 'turn/end', seq: SessionSeq(seq), time: seq, data: { turn, reason: { kind: 'completed' } } }
+}
+
 function compactionStart(seq: number, turn: number | null): SessionEvent {
   return event('compaction/start', seq, { compactionId: `compaction-${seq}`, turn })
 }
@@ -187,6 +191,31 @@ describe('session surface rewind folding', () => {
     const events = [user(0, 'a'), compactionStart(1, null), rewind(2, 0)]
     expect(() => foldSurface(events)).toThrow(/cannot rewind while a compaction is open/)
     expect(() => new SurfaceManager(events).nodes).toThrow(/cannot rewind while a compaction is open/)
+  })
+
+  it('rejects targets inside a historical open turn', () => {
+    for (const target of [0, 1]) {
+      const events = [turnStart(0, 1), user(1, 'a'), turnEnd(2, 1), user(3, 'b'), rewind(4, target)]
+      expect(() => foldSurface(events)).toThrow(new RegExp(`throughSeq ${target} is inside an open turn`))
+      expect(() => new SurfaceManager(events).nodes).toThrow(new RegExp(`throughSeq ${target} is inside an open turn`))
+    }
+  })
+
+  it('rejects targets inside a historical open compaction and accepts its closed boundary', () => {
+    const base = [
+      user(0, 'a'),
+      compactionStart(1, null),
+      compactionSummary(2, 1, [0]),
+      replacement(3, [0, 1, 2], 0, 0),
+      compactionEnd(4, 1, null),
+    ]
+    for (const target of [1, 2, 3]) {
+      const events = [...base, rewind(5, target)]
+      expect(() => foldSurface(events)).toThrow(new RegExp(`throughSeq ${target} is inside an open compaction`))
+      expect(() => new SurfaceManager(events).nodes).toThrow(new RegExp(`throughSeq ${target} is inside an open compaction`))
+    }
+    const closed = foldSurface([...base, rewind(5, 4)])
+    expect(closed.nodes).toEqual([SessionSeq(3)])
   })
 })
 

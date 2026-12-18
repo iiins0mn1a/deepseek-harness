@@ -91,7 +91,7 @@ function surfaceEventAt(
   return index < events.length ? events[index] : candidates?.[index - events.length]
 }
 
-/** Reject a rewind while the current log has an open turn or compaction. */
+/** Reject a rewind while the current log has an open turn or compaction, or the target lies inside a historical one. */
 function assertRewindPreconditions(
   read: (seq: number) => SessionEvent | undefined,
   event: SessionEvent<'session/surface-rewind'>,
@@ -105,6 +105,9 @@ function assertRewindPreconditions(
   }
   let openTurn = false
   let openCompaction = false
+  let targetOpenTurn = false
+  let targetOpenCompaction = false
+  const throughSeq = event.data.throughSeq
   for (let seq = 0; seq < event.seq; seq++) {
     const prior = read(seq)
     if (prior === undefined) {
@@ -132,9 +135,19 @@ function assertRewindPreconditions(
       default:
         break
     }
+    if (seq === throughSeq) {
+      targetOpenTurn = openTurn
+      targetOpenCompaction = openCompaction
+    }
   }
   if (openTurn) throw new Error(`surface rewind at seq ${event.seq}: cannot rewind while a turn is open`)
   if (openCompaction) throw new Error(`surface rewind at seq ${event.seq}: cannot rewind while a compaction is open`)
+  if (targetOpenTurn) {
+    throw new Error(`surface rewind at seq ${event.seq}: throughSeq ${throughSeq} is inside an open turn`)
+  }
+  if (targetOpenCompaction) {
+    throw new Error(`surface rewind at seq ${event.seq}: throughSeq ${throughSeq} is inside an open compaction`)
+  }
 }
 
 /** Resolve tool additions against their immutable historical request header. */

@@ -1028,6 +1028,31 @@ describe('session-query exact reads', () => {
       .toEqual(['shadowed', 'log-only', 'current'])
   })
 
+  it('keeps rewound nodes current and classifies surface nodes removed by a rewind as shadowed', async () => {
+    const ctx = await liveContext()
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('surface-rewind') })
+    const first = session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'first' }], source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+    const second = session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'second' }], source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+    const replacement = session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'replacement' }], source: { kind: 'test' },
+    }), {
+      surfaceOp: { op: 'replace', startSeq: second.seq, endSeq: second.seq },
+      sourceEventSeqs: [second.seq],
+    })
+    session.rewindSurface(second.seq)
+
+    expect((await ctx.sessionQuery.listEvents(session.id)).map(record => record.surface))
+      .toEqual(['current', 'current', 'shadowed', 'log-only'])
+    const current = await ctx.sessionQuery.filterEvents(session.id, [{ kind: 'surface', values: ['current'] }])
+    expect(current.map(document => document.seq)).toEqual([first.seq, second.seq])
+    const shadowed = await ctx.sessionQuery.filterEvents(session.id, [{ kind: 'surface', values: ['shadowed'] }])
+    expect(shadowed.map(document => document.seq)).toEqual([replacement.seq])
+  })
+
   it('reads a detached current surface with its raw-log capture boundary', async () => {
     const ctx = await liveContext()
     const session = await createLiveSession(ctx, { id: brandString<SessionId>('surface-snapshot'), meta: { cwd: '/work' } })

@@ -131,3 +131,27 @@ export function commitSurfaceTokens<Node>(nodes: Node[], plan: SurfaceTokenPlan<
   }
   nodes.splice(plan.target.startIdx, plan.target.endIdx - plan.target.startIdx + 1, plan.node)
 }
+
+/** Positional surface nodes captured at a closed event for a later rewind. */
+export interface SurfaceTokensSnapshot {
+  /** Surface nodes in model-visible order; node objects are immutable. */
+  readonly nodes: readonly MeterSurfaceNode[]
+}
+
+/**
+ * Capture the current positional surface for a rewind target.
+ * @param nodes - current priced surface nodes.
+ * @returns a detached node list.
+ */
+export function snapshotSurfaceTokens(nodes: readonly MeterSurfaceNode[]): SurfaceTokensSnapshot {
+  return { nodes: [...nodes] }
+}
+
+/**
+ * Restore a mutable positional surface from a rewind snapshot.
+ * @param snapshot - nodes captured at the rewind target.
+ * @returns a mutable copy of the captured node list.
+ */
+export function restoreSurfaceTokens(snapshot: SurfaceTokensSnapshot): MeterSurfaceNode[] {
+  return [...snapshot.nodes]
+}

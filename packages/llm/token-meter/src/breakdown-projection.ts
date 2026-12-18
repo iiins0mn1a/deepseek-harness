@@ -1,19 +1,21 @@
 /**
  * Heuristic composition of the current retained surface, independent of route
- * image pricing and provider usage. The state keeps the surviving system
- * prompts and one running surface total; every other node is
- * priced only as a delta, so state size follows the system prompts, not the
- * message count.
+ * image pricing and provider usage. The current state keeps the surviving
+ * system prompts and one running surface total; every other node is priced
+ * only as a delta. Each closed surface change also records a rewind snapshot,
+ * so snapshot memory grows with closed surface changes and retained system
+ * prompts.
  */
 
 import { z } from 'zod'
 import { deriveEventMessage, isSurfaceEvent, SessionSeq } from '@deepseek-ai/dsh-session'
-import type { SurfaceEvent } from '@deepseek-ai/dsh-session'
+import type { SessionEvent, SurfaceEvent } from '@deepseek-ai/dsh-session'
 import { canonicalHeader } from '@deepseek-ai/dsh-session-store'
 import type { ProjectionDefinition } from '@deepseek-ai/dsh-session-projection'
 // Type-only: the `compaction/*` SessionEventMap merges (shadow-price events).
 import type {} from '@deepseek-ai/dsh-compaction'
 import { estimateMessage, estimateToolsTokens } from './estimate.ts'
+import { nextSurfaceLifecycle, resolveRewindSnapshot } from './surface-projection.ts'
 // Type-only: the client projection key and value declaration.
 import type {} from './projection.ts'
 
@@ -44,16 +46,32 @@ const claimSchema = z.object({
   systemSeqs: z.array(sessionSeq),
 }).strict()
 
-/** Plain-JSON checkpoint: surviving system prices, the surface total, and an armed claim. */
+/** Plain-JSON checkpoint: current prices, rewind snapshots, lifecycle, and an armed claim. */
+const breakdownSnapshotValueSchema = z.object({
+  systems: z.array(systemNodeSchema),
+  surfaceTokens: tokenCount,
+  toolsTokens: tokenCount,
+}).strict()
+
+const breakdownSnapshotSchema = z.object({
+  seq: sessionSeq,
+  value: breakdownSnapshotValueSchema,
+}).strict()
+
 const contextBreakdownStateSchema = z.object({
   systems: z.array(systemNodeSchema),
   surfaceTokens: tokenCount,
   claim: claimSchema.optional(),
   breakdown: breakdownSchema,
+  openTurn: z.boolean(),
+  openCompaction: z.boolean(),
+  dirty: z.boolean(),
+  snapshots: z.array(breakdownSnapshotSchema),
 }).strict()
 type ContextBreakdownState = z.infer<typeof contextBreakdownStateSchema>
 type SystemNode = ContextBreakdownState['systems'][number]
 type BreakdownClaim = z.infer<typeof claimSchema>
+type BreakdownSnapshot = z.infer<typeof breakdownSnapshotSchema>
 
 /** The system prompts and surface total after one surface event. */
 interface SurfaceTotals {
@@ -133,6 +151,29 @@ function withoutClaim(state: ContextBreakdownState): ContextBreakdownState {
   return unclaimed
 }
 
+/** Capture the composition fields restored by a surface rewind. */
+function snapshotBreakdown(state: ContextBreakdownState, seq: SessionSeq): BreakdownSnapshot {
+  return {
+    seq,
+    value: {
+      systems: state.systems,
+      surfaceTokens: state.surfaceTokens,
+      toolsTokens: state.breakdown.toolsTokens,
+    },
+  }
+}
+
+/** Update lifecycle and record a snapshot at the first closed state after a change. */
+function finalizeBreakdown(state: ContextBreakdownState, event: SessionEvent): ContextBreakdownState {
+  let next = state
+  const lifecycle = nextSurfaceLifecycle(state, event)
+  if (lifecycle !== undefined) next = { ...next, ...lifecycle }
+  if (!next.openTurn && !next.openCompaction && (next.dirty || next.snapshots.length === 0)) {
+    next = { ...next, snapshots: [...next.snapshots, snapshotBreakdown(next, event.seq)], dirty: false }
+  }
+  return next
+}
+
 /**
  * Context composition with every surviving system message classified as
  * system tokens; all other visible prices are messages.
@@ -144,17 +185,40 @@ function withoutClaim(state: ContextBreakdownState): ContextBreakdownState {
  */
 export const contextBreakdownProjectionDefinition = {
   key: 'contextBreakdown',
-  stateVersion: 7,
+  stateVersion: 8,
   stateSchema: contextBreakdownStateSchema,
   init: (): ContextBreakdownState => ({
     systems: [],
     surfaceTokens: 0,
     breakdown: { systemTokens: 0, toolsTokens: 0, messageTokens: 0 },
+    openTurn: false,
+    openCompaction: false,
+    dirty: false,
+    snapshots: [],
   }),
   apply: (state, event) => {
+    if (event.type === 'session/surface-rewind') {
+      const value = resolveRewindSnapshot(state.snapshots, event.data.throughSeq)
+      if (value === undefined) {
+        throw new Error(`context breakdown: rewind throughSeq ${event.data.throughSeq} has no captured surface state`)
+      }
+      const { claim: _claim, ...unclaimed } = state
+      const restored: ContextBreakdownState = {
+        ...unclaimed,
+        systems: value.systems,
+        surfaceTokens: value.surfaceTokens,
+        breakdown: { ...unclaimed.breakdown, toolsTokens: value.toolsTokens },
+        dirty: true,
+      }
+      return finalizeBreakdown(withTotals(restored, {
+        systems: restored.systems,
+        surfaceTokens: restored.surfaceTokens,
+      }), event)
+    }
+    let next: ContextBreakdownState
     if (event.type === 'compaction/summary' || event.type === 'compaction/prune') {
       const shadowed = new Set<number>(event.data.shadowedSeqs)
-      return {
+      next = {
         ...state,
         claim: {
           start: SessionSeq(event.data.shadowedRange.start),
@@ -163,19 +227,24 @@ export const contextBreakdownProjectionDefinition = {
           systemSeqs: state.systems.filter(system => shadowed.has(system.seq)).map(system => system.seq),
         },
       }
+    } else {
+      // A claim prices only the event immediately after its metering event.
+      const unclaimed = withoutClaim(state)
+      if (event.type === 'request/header') {
+        const toolsTokens = estimateToolsTokens(canonicalHeader(event.data.header))
+        next = toolsTokens === unclaimed.breakdown.toolsTokens
+          ? unclaimed
+          : { ...unclaimed, breakdown: { ...unclaimed.breakdown, toolsTokens } }
+      } else if (!isSurfaceEvent(event)) {
+        next = unclaimed
+      } else {
+        const message = deriveEventMessage(event)
+        const tokens = message === null ? 0 : estimateMessage(message)
+        next = withTotals(unclaimed, placeSurfaceEvent(unclaimed, state.claim, event, tokens))
+      }
     }
-    // A claim prices only the event immediately after its metering event.
-    const unclaimed = withoutClaim(state)
-    if (event.type === 'request/header') {
-      const toolsTokens = estimateToolsTokens(canonicalHeader(event.data.header))
-      return toolsTokens === unclaimed.breakdown.toolsTokens
-        ? unclaimed
-        : { ...unclaimed, breakdown: { ...unclaimed.breakdown, toolsTokens } }
-    }
-    if (!isSurfaceEvent(event)) return unclaimed
-    const message = deriveEventMessage(event)
-    const tokens = message === null ? 0 : estimateMessage(message)
-    return withTotals(unclaimed, placeSurfaceEvent(unclaimed, state.claim, event, tokens))
+    if (next !== state) next = { ...next, dirty: true }
+    return finalizeBreakdown(next, event)
   },
   wire: {
     viewSchema: breakdownSchema,

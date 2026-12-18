@@ -248,6 +248,31 @@ describe('request projection pricing', () => {
     expect(meter.measure(restored).surfaceTokens).toBe(after.surfaceTokens)
   })
 
+  it('restores image offload marks and route prices after a surface rewind', async () => {
+    const placeholder = '[offloaded]'
+    const { meter, session } = await harness(() => ({
+      priceImages: images => images.map(block => (block.offloaded === true
+        ? { visualTokens: 0, text: placeholder }
+        : { visualTokens: VISUAL_TOKENS, text: HANDLE_TEXT })),
+    }))
+    session.append('turn/start', { turn: 1 })
+    const older = imageMessage('older')
+    const olderSeq = session.append('user/message', older, { surfaceOp: 'append' }).seq
+    session.append('request/header', { header: header('vision'), reason: 'initial' })
+    const target = session.append('turn/end', { turn: 1, reason: { kind: 'completed' } }).seq
+    const before = meter.measure(session)
+
+    session.append('turn/start', { turn: 2 })
+    session.append('image/offload', { targets: [{ seq: olderSeq, imageIndexes: [0] }] })
+    session.append('turn/end', { turn: 2, reason: { kind: 'completed' } })
+    expect(meter.measure(session).nodes[0]?.tokens).toBeLessThan(before.nodes[0]!.tokens)
+
+    session.rewindSurface(target)
+    const after = meter.measure(session)
+    expect(after).toEqual({ ...before, logRevision: after.logRevision })
+    expect(after.nodes[0]?.tokens).toBe(before.nodes[0]?.tokens)
+  })
+
   it('fails loud when a route answers a mismatched occurrence count', async () => {
     const broken: LlmImageRequestPricing = { priceImages: () => [] }
     const { meter, session } = await harness(() => broken)

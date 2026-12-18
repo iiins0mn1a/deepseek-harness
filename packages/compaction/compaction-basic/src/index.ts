@@ -230,9 +230,10 @@ export class BasicCompactionEngine extends CompactionEngine {
       if (status === 'idle') this.overflowRetries.delete(agent)
     })
     // A successful response starts a fresh overflow-recovery sequence even
-    // when tool calls continue the same turn into another request.
+    // when tool calls continue the same turn into another request. A surface
+    // rewind also starts a new recovery sequence for the restored surface.
     ctx.on('session/event', (session, event) => {
-      if (event.type !== 'assistant/message') return
+      if (event.type !== 'assistant/message' && event.type !== 'session/surface-rewind') return
       const agent = this.overflowAgents.get(session)
       if (agent !== undefined) this.overflowRetries.delete(agent)
     })

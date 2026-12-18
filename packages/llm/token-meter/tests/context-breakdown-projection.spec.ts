@@ -399,7 +399,7 @@ describe('contextBreakdown session projection', () => {
     expect(projected(ctx, session)).toMatchObject({ systemTokens: 0, messageTokens: 10 })
   })
 
-  it('retains only system prompts and one surface total as history grows and compacts', async () => {
+  it('retains one current system prompt and surface total while recording closed rewind snapshots', async () => {
     const { ctx, session } = await harness()
     appendSystem(session, 'head')
     const first = appendUser(session, 'the first of many messages')
@@ -411,8 +411,11 @@ describe('contextBreakdown session projection', () => {
       if (current === undefined) throw new Error('registered context breakdown has no state')
       return current
     }
-    expect(Object.keys(state()).sort()).toEqual(['breakdown', 'surfaceTokens', 'systems'])
+    expect(Object.keys(state()).sort()).toEqual([
+      'breakdown', 'dirty', 'openCompaction', 'openTurn', 'snapshots', 'surfaceTokens', 'systems',
+    ])
     expect(state().systems).toHaveLength(1)
+    expect(state().snapshots.length).toBeGreaterThan(1)
     appendSummaryMeter(ctx, session, first, last)
     expect(state().claim).toMatchObject({ start: first, end: last, systemSeqs: [] })
     const shadowed = session.surface.nodes.filter(seq => seq >= first)
@@ -450,7 +453,7 @@ describe('contextBreakdown session projection', () => {
     expect(projected(ctx, session)).toMatchObject({ systemTokens: 1009, messageTokens: 10 })
     const checkpoint = JSON.parse(JSON.stringify(checkpointRowsOf(ctx, session))) as CheckpointRows
     const row = checkpoint['contextBreakdown']!
-    expect(row.ver).toBe(7)
+    expect(row.ver).toBe(8)
     // Rows at the log end are viewed as they are: nothing folds past them.
     expect(restoreCheckpoint(ctx, checkpoint, logOf(session)).snapshot.values.contextBreakdown).toEqual(projected(ctx, session))
     appendSummaryMeter(ctx, session, first, last)
@@ -464,7 +467,7 @@ describe('contextBreakdown session projection', () => {
     const stale = { ...checkpoint, contextBreakdown: { ...row, ver: 2, val: { systemTokens: 1004, toolsTokens: 0, messageTokens: -989 } } }
     const replayed = restoreCheckpoint(ctx, stale, logOf(session))
     expect(replayed.snapshot.values.contextBreakdown).toEqual(projected(ctx, session))
-    expect(replayed.checkpoint['contextBreakdown']?.ver).toBe(7)
+    expect(replayed.checkpoint['contextBreakdown']?.ver).toBe(8)
     // A current-version row whose state fails the schema is discarded: the key refolds from init, not from the row.
     const invalid = {
       ...checkpoint,
@@ -496,7 +499,7 @@ describe('contextBreakdown session projection', () => {
         systemTokens: 8, toolsTokens: staleValue.toolsTokens, messageTokens: 9,
       })
       expect(restored.checkpoint).toEqual(current)
-      expect(restored.checkpoint['contextBreakdown']?.ver).toBe(7)
+      expect(restored.checkpoint['contextBreakdown']?.ver).toBe(8)
     } finally {
       await ctx.fiber.dispose()
     }
@@ -546,6 +549,38 @@ describe('contextBreakdown session projection', () => {
       content: [{ type: 'text', text: 'summary' }], source: { kind: 'user' },
     }), { surfaceOp: { op: 'replace', startSeq: first, endSeq: last }, sourceEventSeqs: [first, last] })
     expect(projected(ctx, session)).toEqual(before)
+  })
+
+  it('restores systems, surface totals, and tool prices across repeated and post-compaction rewinds', async () => {
+    const { ctx, session } = await harness()
+    const head = appendSystem(session, 'head')
+    const first = appendUser(session, 'first question')
+    const firstTarget = session.append('request/header', {
+      header: { config: CONFIG, tools: TOOLS }, reason: 'initial',
+    }).seq
+    const firstBreakdown = projected(ctx, session)
+
+    replaceSystem(session, head, 'changed head')
+    const second = appendUser(session, 'second question')
+    session.append('request/header', { header: { config: CONFIG }, reason: 'change' })
+    const compactionId = brandString<CompactionId>('context-breakdown-summary')
+    session.append('compaction/start', { compactionId, turn: null })
+    appendSummaryMeter(ctx, session, first, second)
+    session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'summary' }], source: { kind: 'user' },
+    }), {
+      surfaceOp: { op: 'replace', startSeq: first, endSeq: second },
+      sourceEventSeqs: [first, second],
+    })
+    const secondTarget = session.append('compaction/end', { compactionId, turn: null }).seq
+    const secondBreakdown = projected(ctx, session)
+
+    session.rewindSurface(firstTarget)
+    expect(projected(ctx, session)).toEqual(firstBreakdown)
+    session.rewindSurface(secondTarget)
+    expect(projected(ctx, session)).toEqual(secondBreakdown)
+    session.rewindSurface(firstTarget)
+    expect(projected(ctx, session)).toEqual(firstBreakdown)
   })
 })
 

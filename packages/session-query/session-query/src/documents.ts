@@ -2,6 +2,7 @@
 
 import { currentSessionMessageProjections } from '@deepseek-ai/dsh-session-format-catalog/message-projections'
 import { foldSurface } from '@deepseek-ai/dsh-session-store'
+import { isSurfaceEvent } from '@deepseek-ai/dsh-session'
 import type { SessionEvent, SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { SessionEventRecord, SessionEventSearchDocument, SessionEventSurface } from './types.ts'
 import { SessionQueryError } from './config.ts'
@@ -67,9 +68,11 @@ function classifySurface(events: readonly SessionEvent[]): Map<SessionSeq, Sessi
     )
   }
   const result = new Map<SessionSeq, SessionEventSurface>()
-  for (const seq of folded.nodes) result.set(seq, 'current')
-  for (const replacement of folded.replacements) {
-    for (const seq of replacement.shadowedSeqs) result.set(seq, 'shadowed')
+  const current = new Set(folded.nodes)
+  for (const event of events) {
+    result.set(event.seq, current.has(event.seq)
+      ? 'current'
+      : isSurfaceEvent(event) ? 'shadowed' : 'log-only')
   }
   return result
 }

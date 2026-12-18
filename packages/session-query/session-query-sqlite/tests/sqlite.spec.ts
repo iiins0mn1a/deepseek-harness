@@ -509,6 +509,44 @@ describe('SQLite session search', () => {
     })
   })
 
+  it('reindexes live surfaces after a surface rewind', async () => {
+    const ctx = await liveContext({ path: ':memory:' })
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('rewind-index') })
+    const first = session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'first needle' }], source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+    const second = session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'second needle' }], source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+    const replacement = session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'summary needle' }], source: { kind: 'test' },
+    }), {
+      surfaceOp: { op: 'replace', startSeq: second.seq, endSeq: second.seq },
+      sourceEventSeqs: [second.seq],
+    })
+
+    const before = await ctx.sessionQuery.searchEvents({
+      sessionId: session.id,
+      query: 'needle',
+      filters: [{ kind: 'surface', values: ['current'] }],
+    })
+    expect(new Set(before.items.map(item => item.seq))).toEqual(new Set([first.seq, replacement.seq]))
+
+    session.rewindSurface(second.seq)
+    const after = await ctx.sessionQuery.searchEvents({
+      sessionId: session.id,
+      query: 'needle',
+      filters: [{ kind: 'surface', values: ['current'] }],
+    })
+    expect(new Set(after.items.map(item => item.seq))).toEqual(new Set([first.seq, second.seq]))
+    const shadowed = await ctx.sessionQuery.searchEvents({
+      sessionId: session.id,
+      query: 'needle',
+      filters: [{ kind: 'surface', values: ['shadowed'] }],
+    })
+    expect(new Set(shadowed.items.map(item => item.seq))).toEqual(new Set([replacement.seq]))
+  })
+
   it('searches at the supported FTS5 outer-predicate boundary in both scopes', async () => {
     const ctx = await liveContext()
     const session = await createLiveSession(ctx, {

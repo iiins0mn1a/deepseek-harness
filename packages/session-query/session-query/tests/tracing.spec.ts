@@ -383,6 +383,35 @@ describe('session event tracing', () => {
     expect(repeated.derivedEventSeqs).toEqual([8])
   })
 
+  it('classifies nodes restored by surface rewind as current and nodes it removes as shadowed', async () => {
+    const ctx = await queryContext()
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('trace-rewind') })
+    const first = session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'first' }], source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+    const second = session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'second' }], source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+    const replacement = session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'replacement' }], source: { kind: 'test' },
+    }), {
+      surfaceOp: { op: 'replace', startSeq: second.seq, endSeq: second.seq },
+      sourceEventSeqs: [second.seq],
+    })
+    session.rewindSurface(second.seq)
+
+    await expect(ctx.sessionQuery.traceEvent({ sessionId: session.id, seq: first.seq }))
+      .resolves.toMatchObject({ target: { surface: 'current' } })
+    await expect(ctx.sessionQuery.traceEvent({ sessionId: session.id, seq: second.seq }))
+      .resolves.toMatchObject({ target: { surface: 'current' } })
+    await expect(ctx.sessionQuery.traceEvent({ sessionId: session.id, seq: replacement.seq }))
+      .resolves.toMatchObject({
+        target: { surface: 'shadowed' },
+        replacementChain: [],
+        replacedEventSeqs: [second.seq],
+      })
+  })
+
   it('inspects persisted logs once, prefers live logs, and preserves failures and conflicts', async () => {
     const durable = header('shared', 1, { cwd: '/same' })
     TracePersistence.reset([{ meta: durable, events: [appendEvent(0)] }])

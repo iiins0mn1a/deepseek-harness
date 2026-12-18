@@ -61,6 +61,8 @@ interface ScheduledRetry {
 interface SurfaceSnapshot {
   readonly surface: number[]
   readonly protectedHead: number | undefined
+  readonly openTurn: boolean
+  readonly openCompaction: boolean
 }
 
 /** One native artifact's lifecycle state; no state survives between reads. */
@@ -108,7 +110,12 @@ class Relationships {
   /** Keep the current surface when a later rewind names this event sequence. */
   private captureSurface(seq: number): void {
     if (!this.rewindTargets.has(seq)) return
-    this.surfaceSnapshots.set(seq, { surface: [...this.surface], protectedHead: this.protectedHead })
+    this.surfaceSnapshots.set(seq, {
+      surface: [...this.surface],
+      protectedHead: this.protectedHead,
+      openTurn: this.turn !== null || this.step !== null,
+      openCompaction: this.compaction !== undefined,
+    })
   }
 
   requireTurn(type: string): void {
@@ -377,6 +384,8 @@ class Relationships {
         if (this.compaction !== undefined) throw new SessionFormatError('surface rewind requires no open compaction')
         const snapshot = this.surfaceSnapshots.get(throughSeq)
         if (snapshot === undefined) throw new SessionFormatError('surface rewind throughSeq has no captured surface')
+        if (snapshot.openTurn) throw new SessionFormatError('surface rewind throughSeq is inside an open turn')
+        if (snapshot.openCompaction) throw new SessionFormatError('surface rewind throughSeq is inside an open compaction')
         this.surface = [...snapshot.surface]
         this.protectedHead = snapshot.protectedHead
         break

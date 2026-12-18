@@ -193,8 +193,7 @@ describe('measurement recovery facts', () => {
     const state = checkpointRowsOf(ctx, session).tokenMeasurement!.val
     expect(state).toEqual(initial)
     expect(measurementProjectionDefinition.stateSchema.parse(JSON.parse(JSON.stringify(state)))).toEqual(state)
-    expect(JSON.stringify(state).length).toBeLessThan(200)
-    expect(state).toEqual({
+    expect(state).toMatchObject({
       headerSeq: 2, stepStart: null, invalidSeq: null,
       anchor: { headerSeq: 2, assistantTokens: 0, usage: { inputTokens: 1000, outputTokens: 10 } },
     })

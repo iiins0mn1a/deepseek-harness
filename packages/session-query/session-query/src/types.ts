@@ -35,7 +35,7 @@ export interface SessionListMetadata {
   readonly lastPromptAt: number | null
 }
 
-/** Whether an event is current model context, replaced context, or raw-log-only. */
+/** Whether an event is current model context, removed from current context by replacement or rewind, or raw-log-only. */
 export type SessionEventSurface = 'current' | 'shadowed' | 'log-only'
 
 /** Lightweight identity and source availability for one logical session. */
@@ -129,7 +129,7 @@ export interface SessionEventTraceRequest {
 export interface SessionEventTrace {
   /** Lightweight target record. */
   target: SessionEventRecord
-  /** Immediate positional replacement event, when the target was shadowed. */
+  /** Immediate positional replacement event in the log, when one exists; a later rewind may restore the target. */
   replacedBy?: SessionSeq
   /** Positional replacers from the immediate replacement to the final replacement. */
   replacementChain: SessionSeq[]

@@ -79,7 +79,7 @@ token-meter 通过必需的 `ctx.sessionProjections` 服务注册三个客户端
 
 ### 设计理念
 
-服务将固定大小的恢复信息与可重建的逐节点价格分开。`tokenMeasurement` 保存一个当前请求头引用、一个步骤边界和一个用量锚点。内部价格缓存保留当前节点、assistant 消息提交前的节点价格，以及两者对应的请求头内容。恢复投影只处理检查点后的事件；价格缓存为空时仍可扫描完整日志。插件激活前的同步读取在本地使用相同的纯计量信息折叠函数。
+服务将当前恢复信息（包括闭合 rewind 快照）与可重建的逐节点价格分开。`tokenMeasurement` 保存一个当前请求头引用、一个步骤边界、一个用量锚点和闭合 rewind 快照；`contextPressure` 与 `contextBreakdown` 也记录闭合 rewind 快照。快照内存随闭合 surface 变更增长。内部价格缓存保留当前节点、assistant 消息提交前的节点价格，以及两者对应的请求头内容。恢复投影只处理检查点后的事件；价格缓存为空时仍可扫描完整日志。插件激活前的同步读取在本地使用相同的纯计量信息折叠函数。
 
 只有请求头相同、且提供方用量不低于同一次调用的完整路由估算时，才用它作为测量基准；否则估算完整请求头和当前内容。每次测量都重新计算当前内容和旧锚点的价格，包括当前图片价格与文件句柄文本。投影折叠不执行 I/O，也不调用运行时 hook。
 
@@ -89,9 +89,9 @@ token-meter 通过必需的 `ctx.sessionProjections` 服务注册三个客户端
 |---|---|
 | [`src/index.ts`](src/index.ts) | `TokenMeter` 服务：回放状态、fold、`measure()` 与 `estimateMessage()` |
 | [`src/estimate.ts`](src/estimate.ts) | 固定启发式规则：每 token 四字符加块与角色开销 |
-| [`src/measurement-projection.ts`](src/measurement-projection.ts) | 固定大小的宿主恢复信息，不含逐节点缓存 |
+| [`src/measurement-projection.ts`](src/measurement-projection.ts) | 当前的宿主恢复信息与闭合 rewind 快照，不含逐节点缓存 |
 | [`src/surface-fold.ts`](src/surface-fold.ts) | 与 `measure()` 共享的位置表面 fold |
-| [`src/surface-projection.ts`](src/surface-projection.ts) | O(1) 投影单元的影价协议 |
+| [`src/surface-projection.ts`](src/surface-projection.ts) | 投影单元的影价协议与共享 rewind 快照辅助函数 |
 | [`src/usage-projection.ts`](src/usage-projection.ts) | `tokenUsage` 与 `contextPressure` 投影定义 |
 | [`src/breakdown-projection.ts`](src/breakdown-projection.ts) | `contextBreakdown` 投影定义 |
 | [`src/client.ts`](src/client.ts) | 面向投影消费方、可安全用于浏览器的客户端接口 |
@@ -140,11 +140,11 @@ token-meter 通过必需的 `ctx.sessionProjections` 服务注册三个客户端
 这些限制说明计量在哪里停止、由未来工作接续。它们是当前包约束，不是通用 token 计量对比或任务积压。
 
 - **固定启发式规则是近似值**——没有可复用提供方用量的文本按字符数加结构开销计价，而非精确提供方分词器或请求序列化器；只有声明了定价的路由上的图片出现处携带该路由给出的视觉 token 估值。
-- **价格缓存为空时可扫描完整日志**——固定大小检查点恢复计量信息，不恢复逐节点价格或旧锚点的消息。请求头内容随价格缓存一起重建；热读取不增加日志访问。测量恢复仍可能读取检查点之前的日志。请求头引用与按日志重建的缓存不符时，会丢弃该缓存，从头执行原有计算。
+- **价格缓存为空时可扫描完整日志**——检查点恢复当前计量信息与 rewind 快照，不恢复逐节点价格或旧锚点的消息。请求头内容随价格缓存一起重建；热读取不增加日志访问。测量恢复仍可能读取检查点之前的日志。请求头引用与按日志重建的缓存不符时，会丢弃该缓存，从头执行原有计算。
 - **每次测量都克隆当前表面**——连贯不可变快照让读取为 O(surface)，包括低于阈值的压力检查。
 - **提供方用量只在规范 envelope 完全相同时可复用**——工具、提供方、模型或调用配置变化会刻意回退到完整启发式估算；系统提示词变更在下一次成功调用之前按带符号的表面增量计量。
 - **系统提示词改写不带影子价**——循环替换 system 节点时没有紧邻的计量事件，因此 `contextPressure.projectedTokens` 以零增量折叠该替换，直到下一个用量样本；`contextBreakdown.systemTokens` 与 `measure()` 会立即按新提示词重新计价。
-- **构成检查点保留当前 surface**——精确的 system/message 分类需要位置条目；检查点大小和 surface 事件折叠成本为 O(当前保留 surface)。
+- **构成检查点保留当前 surface 与闭合 rewind 快照**——精确的 system/message 分类需要位置条目；检查点大小和 surface 事件折叠成本随当前保留 surface 与闭合 surface 变更增长。
 
 <a id="dev-note"></a>
 ### 开发备注

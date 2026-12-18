@@ -28,15 +28,16 @@ import type {
   StreamChunk,
   TokenUsage,
 } from '@deepseek-ai/dsh-llm'
-import { type SessionId, SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
+import { KNOWN_SESSION_EVENT_TYPES, type SessionId, SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { Session as SessionInterface } from '@deepseek-ai/dsh-session'
+import { assertReleasedV4Relationships } from '@deepseek-ai/dsh-session-format-v3-to-v4'
 import SessionStore, { Session } from '@deepseek-ai/dsh-session-store'
 import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
 import { agentEvents, type Agent, type RequestErrorAction } from '@deepseek-ai/dsh-agent'
 import ToolResultPruner from '@deepseek-ai/dsh-compaction-tool-result-pruner'
-import { checkpointRowsOf, createDetachedSession, createUnpublishedSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { checkpointRowsOf, createDetachedSession, createLiveSession, createUnpublishedSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import type { CheckpointRows } from '@deepseek-ai/dsh-agent-loop-testkit'
 
 declare module '@deepseek-ai/dsh-llm' {
@@ -167,6 +168,39 @@ async function conversation(ctx: Context, turns = 4, text = 'fixture '.repeat(40
   session.append('turn/start', {
     turn: turns + 1,
   })
+  return session
+}
+
+/** The same closed-turn conversation on a live Session so session/event observers see later rewinds. */
+async function liveConversation(ctx: Context, turns: number): Promise<SessionInterface> {
+  const session = await createLiveSession(ctx, { id: brandString<SessionId>('live-conversation') })
+  for (let turn = 1; turn <= turns; turn += 1) {
+    session.append('turn/start', { turn })
+    session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: `fixture ${turn} `.repeat(40).trim() }],
+      source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+    session.append('step/start', { turn, step: 1 })
+    if (turn === 1) {
+      session.append('request/header', {
+        header: { config: { provider: MODEL, model: MODEL } },
+        reason: 'initial',
+      })
+    }
+    session.append('assistant/message', {
+      stream: [],
+      turn,
+      step: 1,
+      message: createMessage({
+        role: 'assistant',
+        content: [{ type: 'text', text: `fixture ${turn} `.repeat(40).trim() }],
+        source: { kind: 'model', provider: MODEL, model: MODEL },
+      }),
+    }, { surfaceOp: 'append' })
+    session.append('step/end', { turn, step: 1 })
+    session.append('turn/end', { turn, reason: { kind: 'completed' } })
+  }
+  session.append('turn/start', { turn: turns + 1 })
   return session
 }
 
@@ -324,6 +358,36 @@ async function compactIfNeeded(
   model: string | undefined = MODEL,
 ): Promise<CompactionResult | null> {
   return compact.compactIfNeeded(agent(session, model), trigger, SIGNAL)
+}
+
+/** Verify that one compaction's summary span and replacement sources match its result. */
+function assertCompactionRelationships(session: Session, result: CompactionResult): void {
+  const events = session.snapshotEvents()
+  const summary = events[result.summarySeq]
+  if (summary?.type !== 'compaction/summary') throw new Error('missing compaction summary')
+  expect(summary.data.shadowedSeqs).toEqual(result.shadowedSeqs)
+  expect(summary.data.shadowedRange).toEqual(result.shadowedRange)
+  const replacement = events[result.summarySeq + 1]
+  if (replacement?.type !== 'user/message') throw new Error('missing compaction replacement')
+  expect(replacement.sourceEventSeqs).toEqual([
+    result.startSeq,
+    result.summarySeq,
+    ...result.shadowedSeqs,
+  ])
+  expect(replacement.surfaceOp).toEqual({
+    op: 'replace',
+    startSeq: result.shadowedRange.start,
+    endSeq: result.shadowedRange.end,
+  })
+}
+
+/** JSON artifact shape consumed by the released-v4 relationship validator. */
+function releasedArtifact(session: Session): Parameters<typeof assertReleasedV4Relationships>[0] {
+  return JSON.parse(JSON.stringify({
+    header: session.header,
+    events: session.snapshotEvents(),
+    inheritedEventCount: session.inheritedEventCount,
+  })) as Parameters<typeof assertReleasedV4Relationships>[0]
 }
 
 describe('compact configuration and defaults', () => {
@@ -964,6 +1028,52 @@ describe('pressure measurement and retention', () => {
 
     const priced = ctx.tokenMeter.measure(session)
     expect(selectCompactableRange(session, priced, 1)).toBeNull()
+  })
+})
+
+describe('surface rewind compaction relationships', () => {
+  it('keeps summary spans and replacement sources valid across rewind, continuation, and a second compaction', async () => {
+    const compact = service({ auto: false, thresholdRatio: 0.5, retainTokens: 180 })
+    const session = await conversation(fixtureCtx, 4, 'fixture '.repeat(160).trim())
+    const first = await compactIfNeeded(compact, session)
+    if (first === null) throw new Error('expected the first compaction')
+    expect(first.shadowedSeqs.length).toBeGreaterThan(0)
+    session.append('turn/end', { turn: 5, reason: { kind: 'completed' } })
+
+    const target = session.snapshotEvents().find(event => event.type === 'turn/end' && event.data.turn === 3)
+    if (target === undefined) throw new Error('missing turn 3 end')
+    session.rewindSurface(target.seq)
+    expect(session.surface.nodes).not.toContain(SessionSeq(first.summarySeq + 1))
+
+    session.append('turn/start', { turn: 6 })
+    session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'resume question' }],
+      source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+    session.append('step/start', { turn: 6, step: 1 })
+    session.append('assistant/message', {
+      stream: [],
+      turn: 6,
+      step: 1,
+      message: createMessage({
+        role: 'assistant',
+        content: [{ type: 'text', text: 'continued' }],
+        source: { kind: 'model', provider: MODEL, model: MODEL },
+      }),
+    }, { surfaceOp: 'append' })
+    session.append('step/end', { turn: 6, step: 1 })
+    session.append('turn/end', { turn: 6, reason: { kind: 'completed' } })
+
+    session.append('turn/start', { turn: 7 })
+    const second = await compactIfNeeded(compact, session)
+    if (second === null) throw new Error('expected the second compaction')
+    session.append('turn/end', { turn: 7, reason: { kind: 'completed' } })
+
+    expect(second.shadowedSeqs.length).toBeGreaterThan(0)
+    expect(second.shadowedSeqs).not.toContain(SessionSeq(first.summarySeq + 1))
+    assertCompactionRelationships(session, first)
+    assertCompactionRelationships(session, second)
+    assertReleasedV4Relationships(releasedArtifact(session), KNOWN_SESSION_EVENT_TYPES)
   })
 })
 
@@ -2281,6 +2391,36 @@ describe('automatic listener and loader composition', () => {
     expect(session.surface.replaceGeneration).toBe(beforeGeneration + 1)
     expect(session.snapshotEvents().some(event => event.type === 'compaction/summary')).toBe(true)
     expect(session.surface.nodes).toContain(retainedSeq)
+  })
+
+  it('resets overflow recovery after a surface rewind', async () => {
+    const ctx = createContext(10_000)
+    const compact = new TestCompactionEngine(ctx, {
+      headroomTokens: 0,
+      maxTokens: 8192,
+      thresholdRatio: 1,
+      retainTokens: 900,
+      maxOverflowRetries: 1,
+    })
+    const session = await liveConversation(ctx, 3)
+    const owner = agent(session, MODEL)
+    expect(await recover(ctx, owner, overflow())).toBe(true)
+    session.append('turn/end', { turn: 4, reason: { kind: 'completed' } })
+
+    const target = session.snapshotEvents().find(event => event.type === 'turn/end' && event.data.turn === 2)
+    if (target === undefined) throw new Error('missing turn 2 end')
+    session.rewindSurface(target.seq)
+    session.append('turn/start', { turn: 5 })
+    session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'resume '.repeat(500) }],
+      source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+
+    const compactSpy = vi.spyOn(compact, 'compactIfNeeded')
+    const decision = await recover(ctx, owner, overflow())
+    expect(compactSpy).toHaveBeenCalledTimes(1)
+    expect(decision).toBe(true)
+    expect(session.snapshotEvents().filter(event => event.type === 'compaction/summary')).toHaveLength(2)
   })
 
   it('authorizes overflow retry when pruning alone advances an indivisible surface', async () => {

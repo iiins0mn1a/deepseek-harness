@@ -11,6 +11,7 @@ const RELATIONSHIP_TYPES = new Set([
   'tool/call', 'request/header', 'request/context', 'tool/ptc-dispatch-start', 'tool/ptc-dispatch',
   'llm/retry', 'llm/retry-started', 'session/title', 'session/title-llm-request', 'command/run',
   'command/done', 'compaction/start', 'compaction/summary', 'compaction/end', 'compaction/prune', 'session/end-seed',
+  'session/surface-rewind',
 ])
 
 function record(value: SessionFormatJsonValue | undefined, subject: string): SessionFormatJsonObject {
@@ -56,6 +57,12 @@ interface ScheduledRetry {
   started: boolean
 }
 
+/** Surface membership and protected system head captured after one event. */
+interface SurfaceSnapshot {
+  readonly surface: number[]
+  readonly protectedHead: number | undefined
+}
+
 /** One native artifact's lifecycle state; no state survives between reads. */
 class Relationships {
   turn: number | null = null
@@ -75,10 +82,19 @@ class Relationships {
   readonly retryIds = new Set<string>()
   readonly commands = new Set<string>()
   readonly orphanCompactions = new Set<number>()
+  private readonly rewindTargets = new Set<number>()
+  private readonly surfaceSnapshots = new Map<number, SurfaceSnapshot>()
 
   constructor(readonly artifact: SessionFormatArtifact, readonly knownEventTypes: ReadonlySet<string>) {
     let start: number | undefined
     for (const event of artifact.events) {
+      if (knownEventTypes.has(event.type) && event.type === 'session/surface-rewind'
+        && isSessionFormatJsonObject(event.data)) {
+        const target = event.data['throughSeq']
+        if (typeof target === 'number' && Number.isSafeInteger(target) && target >= 0 && !Object.is(target, -0)) {
+          this.rewindTargets.add(target)
+        }
+      }
       if (!knownEventTypes.has(event.type)) continue
       if (event.type === 'compaction/start') start = event.seq
       if (event.type === 'compaction/end') start = undefined
@@ -87,6 +103,12 @@ class Relationships {
         start = undefined
       }
     }
+  }
+
+  /** Keep the current surface when a later rewind names this event sequence. */
+  private captureSurface(seq: number): void {
+    if (!this.rewindTargets.has(seq)) return
+    this.surfaceSnapshots.set(seq, { surface: [...this.surface], protectedHead: this.protectedHead })
   }
 
   requireTurn(type: string): void {
@@ -286,7 +308,10 @@ class Relationships {
   }
 
   accept(event: SessionFormatEvent): void {
-    if (!this.knownEventTypes.has(event.type) || !RELATIONSHIP_TYPES.has(event.type)) return
+    if (!this.knownEventTypes.has(event.type) || !RELATIONSHIP_TYPES.has(event.type)) {
+      this.captureSurface(event.seq)
+      return
+    }
     const data = record(event.data, event.type)
     if (STEP_EVENT_TYPES.has(event.type)) this.requireStep(event, data)
     if (event.type.startsWith('turn/') && this.compaction !== undefined && !this.orphanCompactions.has(this.compaction.seq)) {
@@ -346,8 +371,19 @@ class Relationships {
         if (event['surfaceOp'] !== 'append' && source['kind'] === 'compact-checkpoint') this.compactionOwner(source, 'compaction checkpoint')
         break
       }
+      case 'session/surface-rewind': {
+        const throughSeq = earlier(data['throughSeq'], event.seq, 'surface rewind throughSeq')
+        if (this.turn !== null || this.step !== null) throw new SessionFormatError('surface rewind requires a closed turn')
+        if (this.compaction !== undefined) throw new SessionFormatError('surface rewind requires no open compaction')
+        const snapshot = this.surfaceSnapshots.get(throughSeq)
+        if (snapshot === undefined) throw new SessionFormatError('surface rewind throughSeq has no captured surface')
+        this.surface = [...snapshot.surface]
+        this.protectedHead = snapshot.protectedHead
+        break
+      }
       case 'session/end-seed': this.compaction = undefined; break
     }
+    this.captureSurface(event.seq)
   }
 }
 

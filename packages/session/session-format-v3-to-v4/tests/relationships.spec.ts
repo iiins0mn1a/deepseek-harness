@@ -61,6 +61,11 @@ const compact = (): Row[] => [
   row('compaction/end', { compactionId: 'c', sourceCommandId: 'cmd', turn: 1 }),
   row('turn/end', { turn: 1, reason: { kind: 'completed' } }),
 ]
+const rewind = (throughSeq: number): Row => row('session/surface-rewind', { throughSeq })
+const inputWithId = (id: string): Row => ({
+  ...row('user/message', { id, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: id }] }),
+  surfaceOp: 'append',
+})
 const change = (rows: Row[], index: number, data: Record<string, unknown>): Row[] =>
   rows.map((candidate, i) => i === index ? { ...candidate, data: { ...candidate.data, ...data } } : candidate)
 const retry = (changes: Record<string, unknown> = {}) => row('llm/retry', { ...step, retryId: 'retry', retry: 1, provider: 'mock', policyKey: 'policy', ...changes })
@@ -119,6 +124,58 @@ describe('mandatory V4 lifecycle restoration', () => {
     const restored = reopen(ctx, rows)
     expect(restored.artifact.events[0]?.data).toEqual(opaque.data)
     expect(restored.messages[0]?.source).toEqual(message.source)
+  })
+})
+
+describe('V4 surface rewind relationships', () => {
+  it('restores a pre-compaction surface and accepts earlier and later historical targets', () => {
+    expect(reopen(ctx, [...compact(), rewind(1)]).messages.map(message => message.id)).toEqual(['input'])
+    expect(reopen(ctx, [...compact(), rewind(1), rewind(4)]).messages.map(message => message.id)).toEqual(['checkpoint'])
+    expect(reopen(ctx, [...compact(), rewind(1), rewind(4), rewind(0)]).messages).toEqual([])
+    expect(reopen(ctx, [...compact(), rewind(1), rewind(4), rewind(0), rewind(1)]).messages.map(message => message.id))
+      .toEqual(['input'])
+  })
+
+  it('continues after a rewind with a new turn and compaction, then restores a post-rewind target', () => {
+    const rows = [
+      ...compact(),
+      rewind(1),
+      row('turn/start', { turn: 2 }),
+      inputWithId('input-2'),
+    ]
+    const compactionStartSeq = rows.length
+    rows.push(row('compaction/start', { compactionId: 'c2', sourceCommandId: 'cmd2', turn: 2 }))
+    const summarySeq = rows.length
+    rows.push(row('compaction/summary', {
+      compactionId: 'c2', sourceCommandId: 'cmd2', summary: [{ type: 'text', text: 'summary 2' }],
+      shadowedRange: { start: 1, end: 9 }, shadowedSeqs: [1, 9], shadowedTokenCount: 1, provider: 'mock', model: 'mock',
+    }))
+    rows.push({
+      ...row('user/message', {
+        id: 'checkpoint-2', role: 'user',
+        source: { kind: 'compact-checkpoint', compactionId: 'c2', sourceCommandId: 'cmd2' },
+        content: [{ type: 'text', text: 'summary 2' }],
+      }),
+      surfaceOp: { op: 'replace', startSeq: 1, endSeq: 9 },
+      sourceEventSeqs: [1, 9, compactionStartSeq, summarySeq],
+    })
+    rows.push(row('compaction/end', { compactionId: 'c2', sourceCommandId: 'cmd2', turn: 2 }))
+    rows.push(row('turn/end', { turn: 2, reason: { kind: 'completed' } }))
+    rows.push(rewind(9))
+    expect(reopen(ctx, rows).messages.map(message => message.id)).toEqual(['input', 'input-2'])
+  })
+
+  it('rejects a non-earlier target and an open turn or compaction', () => {
+    expect(() => reopen(ctx, [...compact(), rewind(7)])).toThrow(/surface rewind throughSeq must name an earlier event/)
+    expect(() => reopen(ctx, [...compact(), rewind(99)])).toThrow(/surface rewind throughSeq must name an earlier event/)
+    expect(() => reopen(ctx, [...compact(), rewind(-1)])).toThrow()
+    expect(() => reopen(ctx, [...compact(), rewind(1.5)])).toThrow()
+    expect(() => reopen(ctx, [...begin(), input(), rewind(0)])).toThrow(/surface rewind requires a closed turn/)
+    expect(() => reopen(ctx, [
+      input(),
+      row('compaction/start', { compactionId: 'c', sourceCommandId: 'cmd', turn: null }),
+      rewind(0),
+    ])).toThrow(/surface rewind requires no open compaction/)
   })
 })
 
@@ -235,6 +292,30 @@ describe('V4 protected system surface and malformed relationship inputs', () => 
       [...begin(), system(), input(), { ...replacement, sourceEventSeqs: [0] }],
       [...begin(), system(), row('compaction/prune', { shadowedRange: { start: 2, end: 2 }, shadowedSeqs: [2] })],
     ]) expect(() => reopen(ctx, rows)).toThrow()
+  })
+
+  it('restores the protected system head when rewinding past an exact replacement', () => {
+    const replacement = {
+      ...row('system/message', {
+        turn: 2, step: 1,
+        message: { id: 'system-2', role: 'system', source: { kind: 'system-prompt' }, content: [{ type: 'text', text: 'system 2' }] },
+      }),
+      surfaceOp: { op: 'replace', startSeq: 2, endSeq: 2 },
+      sourceEventSeqs: [2],
+    }
+    const rows = [
+      ...begin(), system(), input(), ...end(),
+      row('turn/start', { turn: 2 }), row('step/start', { turn: 2, step: 1 }), replacement,
+      row('step/end', { turn: 2, step: 1 }), row('turn/end', { turn: 2, reason: { kind: 'completed' } }),
+      rewind(2),
+      row('turn/start', { turn: 3 }),
+      row('compaction/start', { compactionId: 'c', sourceCommandId: 'cmd', turn: 3 }),
+      row('compaction/summary', {
+        compactionId: 'c', sourceCommandId: 'cmd', summary: [{ type: 'text', text: 'summary' }],
+        shadowedRange: { start: 2, end: 2 }, shadowedSeqs: [2], shadowedTokenCount: 1, provider: 'mock', model: 'mock',
+      }),
+    ]
+    expect(() => reopen(ctx, rows)).toThrow(/compaction cannot shadow the protected system head/)
   })
 
   it('rejects malformed relationship values and mismatched inherited transaction ownership', () => {

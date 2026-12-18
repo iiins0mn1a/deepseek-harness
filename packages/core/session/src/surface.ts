@@ -168,6 +168,13 @@ export function validateSessionEventData(
   subject: string,
 ): void {
   const data: unknown = event.data
+  if (event.type === 'session/surface-rewind') {
+    if (!isRecord(data) || Object.keys(data).length !== 1
+      || !Object.hasOwn(data, 'throughSeq') || !isEventSeq(data['throughSeq'])) {
+      throw new Error(`${subject} requires only a non-negative safe throughSeq`)
+    }
+    return
+  }
   if (SURFACE_EVENT_TYPES.has(event.type) && isRecord(data)) {
     const message = event.type === 'user/message' ? data : data['message']
     if (isRecord(message)) {
@@ -235,7 +242,7 @@ export interface SurfaceFoldReplacement {
 export interface SurfaceFoldResult {
   /** Current surface event sequences in model-visible order. */
   nodes: SessionSeq[]
-  /** Replacement operations in event order. */
+  /** Replacement operations in event order; a later rewind can restore a shadowed node, so current membership is {@link nodes}. */
   replacements: SurfaceFoldReplacement[]
   /** Immutable projected messages, keyed by their original event sequences. */
   projectedMessages: ReadonlyMap<SessionSeq, Message>
@@ -254,9 +261,9 @@ export interface SessionSurface {
   readonly nodes: readonly SessionSeq[]
   /** Current system nodes in surface order, scanned from the surface on each read; citations do not affect membership. */
   readonly systemNodes: readonly SystemSurfaceNode[]
-  /** Monotonic count of committed positional replacements. */
+  /** Monotonic count of committed positional replacements and surface rewinds. */
   readonly replaceGeneration: number
-  /** Monotonic count of committed replacements and plugin-owned message changes. */
+  /** Monotonic count of committed replacements, surface rewinds, and plugin-owned message changes. */
   readonly contentGeneration: number
 }
 

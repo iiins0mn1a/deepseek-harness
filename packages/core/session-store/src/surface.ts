@@ -41,6 +41,16 @@ interface SurfaceFoldState {
   projections: Set<SessionMessageProjection>
 }
 
+/** Surface and message-projection state captured after one replayed event. */
+interface SurfaceStateSnapshot {
+  readonly nodes: readonly SessionSeq[]
+  readonly projectedMessages: ReadonlyMap<SessionSeq, Message>
+  readonly projections: ReadonlySet<SessionMessageProjection>
+}
+
+/** Resolve the historical surface state a rewind target restores. */
+type SurfaceRewindHistory = (throughSeq: SessionSeq) => SurfaceStateSnapshot
+
 /** A validated replacement transition that has not mutated fold state yet. */
 interface SurfaceReplacePlan extends SurfaceFoldReplacement {
   kind: 'replace'
@@ -53,10 +63,78 @@ type SurfacePlan =
   | { kind: 'append'; seq: SessionSeq }
   | SurfaceReplacePlan
   | { kind: 'project'; projection: SessionMessageProjection; messages: ReadonlyMap<SessionSeq, Message> }
+  | { kind: 'rewind'; seq: SessionSeq; snapshot: SurfaceStateSnapshot }
 
 /** Create an empty surface fold state. */
 function createFoldState(): SurfaceFoldState {
   return { nodes: [], replaceGeneration: 0, contentGeneration: 0, projectedMessages: new Map(), projections: new Set() }
+}
+
+/** Copy the mutable parts of one fold state for a historical rewind target. */
+function snapshotSurfaceState(state: SurfaceFoldState): SurfaceStateSnapshot {
+  return {
+    nodes: [...state.nodes],
+    projectedMessages: new Map(state.projectedMessages),
+    projections: new Set(state.projections),
+  }
+}
+
+/** Read one event from the committed log or the following candidate batch. */
+function surfaceEventAt(
+  events: readonly SessionEvent[],
+  baseSeq: SessionLogOffset,
+  candidates: readonly SessionEvent[] | undefined,
+  seq: number,
+): SessionEvent | undefined {
+  const index = seq - baseSeq
+  if (index < 0) return undefined
+  return index < events.length ? events[index] : candidates?.[index - events.length]
+}
+
+/** Reject a rewind while the current log has an open turn or compaction. */
+function assertRewindPreconditions(
+  read: (seq: number) => SessionEvent | undefined,
+  event: SessionEvent<'session/surface-rewind'>,
+  baseSeq: SessionLogOffset,
+): void {
+  if (baseSeq !== 0) {
+    throw new Error('surface rewind requires a surface fold over the complete session log')
+  }
+  if (event.data.throughSeq >= event.seq) {
+    throw new Error(`surface rewind at seq ${event.seq}: throughSeq ${event.data.throughSeq} must reference an earlier event`)
+  }
+  let openTurn = false
+  let openCompaction = false
+  for (let seq = 0; seq < event.seq; seq++) {
+    const prior = read(seq)
+    if (prior === undefined) {
+      throw new Error(`surface rewind at seq ${event.seq} cannot inspect event seq ${seq}`)
+    }
+    // Compaction brackets are plugin-owned event names, so this core fold matches
+    // their released vocabulary without depending on the compaction package.
+    const type: string = prior.type
+    switch (type) {
+      case 'turn/start':
+        openTurn = true
+        break
+      case 'turn/end':
+        openTurn = false
+        break
+      case 'compaction/start':
+        openCompaction = true
+        break
+      case 'compaction/end':
+        openCompaction = false
+        break
+      case 'session/end-seed':
+        openCompaction = false
+        break
+      default:
+        break
+    }
+  }
+  if (openTurn) throw new Error(`surface rewind at seq ${event.seq}: cannot rewind while a turn is open`)
+  if (openCompaction) throw new Error(`surface rewind at seq ${event.seq}: cannot rewind while a compaction is open`)
 }
 
 /** Resolve tool additions against their immutable historical request header. */
@@ -190,16 +268,22 @@ function planSurfaceEvent(
   baseSeq: SessionLogOffset,
   projections: readonly SessionMessageProjection[],
   candidates?: readonly SessionEvent[],
+  rewindHistory?: SurfaceRewindHistory,
 ): SurfacePlan | undefined {
   if (event.seq !== expectedSeq) {
     throw new Error(`session event seq ${event.seq} is not contiguous; expected ${expectedSeq}`)
   }
   const surfaceOp = validateSurfaceMetadata(event)
   const read = (seq: number): SessionEvent | undefined => {
-    const index = seq - baseSeq
-    return index < events.length ? events[index] : candidates?.[index - events.length]
+    return surfaceEventAt(events, baseSeq, candidates, seq)
   }
   assertDeveloperHeader(event, read)
+  if (event.type === 'session/surface-rewind') {
+    validateSessionEventData(event, `session/surface-rewind at seq ${event.seq}`)
+    assertRewindPreconditions(read, event, baseSeq)
+    if (rewindHistory === undefined) throw new Error(`surface rewind at seq ${event.seq} has no historical surface resolver`)
+    return { kind: 'rewind', seq: event.seq, snapshot: rewindHistory(event.data.throughSeq) }
+  }
   const projection = projections.find(item => item.type === event.type)
   if (projection !== undefined) {
     let projectionEvents: readonly SessionEvent[] | undefined
@@ -238,8 +322,9 @@ function applySurfaceEvent(
   events: readonly SessionEvent[],
   baseSeq: SessionLogOffset,
   projections: readonly SessionMessageProjection[],
+  rewindHistory?: SurfaceRewindHistory,
 ): SurfaceFoldReplacement | undefined {
-  const plan = planSurfaceEvent(state, event, expectedSeq, events, baseSeq, projections)
+  const plan = planSurfaceEvent(state, event, expectedSeq, events, baseSeq, projections, undefined, rewindHistory)
   return applySurfacePlan(state, plan)
 }
 
@@ -258,6 +343,12 @@ function applySurfacePlan(
     for (const [seq, message] of plan.messages) state.projectedMessages.set(seq, message)
     state.projections.add(plan.projection)
     state.contentGeneration += 1
+  } else if (plan?.kind === 'rewind') {
+    state.nodes = [...plan.snapshot.nodes]
+    state.projectedMessages = new Map(plan.snapshot.projectedMessages)
+    state.projections = new Set(plan.snapshot.projections)
+    state.replaceGeneration += 1
+    state.contentGeneration += 1
   }
   if (plan?.kind !== 'replace') return
   return {
@@ -268,28 +359,70 @@ function applySurfacePlan(
   }
 }
 
+/** Replay one contiguous range and resolve rewinds from snapshots captured in that range. */
+function foldSurfaceRange(
+  events: readonly SessionEvent[],
+  throughSeq: SessionSeq | undefined,
+  projections: readonly SessionMessageProjection[],
+  baseSeq: SessionLogOffset = SessionLogOffset(0),
+  candidates?: readonly SessionEvent[],
+): { state: SurfaceFoldState; replacements: SurfaceFoldReplacement[] } {
+  const state = createFoldState()
+  const replacements: SurfaceFoldReplacement[] = []
+  if (throughSeq === undefined) return { state, replacements }
+  if (throughSeq < baseSeq) {
+    throw new Error(`surface fold through seq ${throughSeq} precedes base seq ${baseSeq}`)
+  }
+  const eventAt = (seq: number): SessionEvent => {
+    const event = surfaceEventAt(events, baseSeq, candidates, seq)
+    if (event === undefined) throw new Error(`session event seq ${seq} is missing from the surface fold`)
+    return event
+  }
+  const targets = new Set<SessionSeq>()
+  for (let seq = baseSeq; seq <= throughSeq; seq++) {
+    const event = eventAt(seq)
+    if (event.type !== 'session/surface-rewind') continue
+    const data: unknown = event.data
+    if (!isRecord(data)) continue
+    const target = data['throughSeq']
+    if (typeof target === 'number' && Number.isSafeInteger(target) && target >= 0 && !Object.is(target, -0)) {
+      targets.add(SessionSeq(target))
+    }
+  }
+  const snapshots = new Map<SessionSeq, SurfaceStateSnapshot>()
+  const history: SurfaceRewindHistory = (target) => {
+    const snapshot = snapshots.get(target)
+    if (snapshot === undefined) {
+      throw new Error(`surface rewind target seq ${target} has no snapshot in this fold`)
+    }
+    return snapshot
+  }
+  for (let seq = baseSeq; seq <= throughSeq; seq++) {
+    const event = eventAt(seq)
+    const plan = planSurfaceEvent(state, event, SessionSeq(seq), events, baseSeq, projections, candidates, history)
+    const replacement = applySurfacePlan(state, plan)
+    if (replacement !== undefined) replacements.push(replacement)
+    if (targets.has(SessionSeq(seq))) snapshots.set(SessionSeq(seq), snapshotSurfaceState(state))
+  }
+  return { state, replacements }
+}
+
 /**
  * Replay a complete session log through the canonical surface fold.
  * @param events - session events in contiguous seq order.
  * @param projections - pure interpreters for plugin-owned message changes; required definitions must be supplied.
  * @returns detached current sequences and replacement history.
- * @throws when an interpreter is missing or an event violates its projection, surface metadata, source attribution, or replacement rules.
+ * @throws when an interpreter is missing or an event violates its projection,
+ *   surface metadata, source attribution, replacement rules, or rewind preconditions.
  */
 export function foldSurface(events: readonly SessionEvent[], projections: readonly SessionMessageProjection[] = []): SurfaceFoldResult {
-  const state = createFoldState()
-  const replacements: SurfaceFoldReplacement[] = []
-  for (const [index, event] of events.entries()) {
-    const replacement = applySurfaceEvent(
-      state,
-      event,
-      SessionSeq(index),
-      events,
-      SessionLogOffset(0),
-      projections,
-    )
-    if (replacement !== undefined) replacements.push(replacement)
+  const lastSeq = events.length === 0 ? undefined : SessionSeq(events.length - 1)
+  const folded = foldSurfaceRange(events, lastSeq, projections)
+  return {
+    nodes: [...folded.state.nodes],
+    replacements: folded.replacements,
+    projectedMessages: new Map(folded.state.projectedMessages),
   }
-  return { nodes: [...state.nodes], replacements, projectedMessages: new Map(state.projectedMessages) }
 }
 
 /** Incremental ordered surface view and append-boundary validator. */
@@ -325,7 +458,7 @@ export class SurfaceManager implements SessionSurface {
     this._pendingPlan = {
       event,
       expectedSeq,
-      plan: planSurfaceEvent(this._state, event, expectedSeq, this.log, this.baseSeq, this.projections),
+      plan: planSurfaceEvent(this._state, event, expectedSeq, this.log, this.baseSeq, this.projections, undefined, this.rewindHistory()),
     }
   }
 
@@ -338,10 +471,13 @@ export class SurfaceManager implements SessionSurface {
     this._assertProjections()
     if (this._lastProcessedSeq < this.baseSeq + this.log.length - 1) this._processDelta()
     const lastProcessedSeq = SessionSeq(this.baseSeq + this.log.length + events.length - 1)
-    if (events.every(event => (event.surfaceOp === undefined || event.surfaceOp === 'append')
+    const rewindHistory = this.rewindHistory(events)
+    if (events.every(event => event.type !== 'session/surface-rewind'
+      && (event.surfaceOp === undefined || event.surfaceOp === 'append')
       && !this.projections.some(projection => projection.type === event.type))) {
       const plans = events.map((event, index) => planSurfaceEvent(
-        this._state, event, SessionSeq(this.baseSeq + this.log.length + index), this.log, this.baseSeq, this.projections, events,
+        this._state, event, SessionSeq(this.baseSeq + this.log.length + index),
+        this.log, this.baseSeq, this.projections, events, rewindHistory,
       ))
       return () => {
         for (const plan of plans) applySurfacePlan(this._state, plan)
@@ -357,7 +493,7 @@ export class SurfaceManager implements SessionSurface {
     }
     const plans = events.map((event, index) => {
       const plan = planSurfaceEvent(
-        state, event, SessionSeq(this.baseSeq + this.log.length + index), this.log, this.baseSeq, this.projections, events,
+        state, event, SessionSeq(this.baseSeq + this.log.length + index), this.log, this.baseSeq, this.projections, events, rewindHistory,
       )
       applySurfacePlan(state, plan)
       return plan
@@ -369,14 +505,14 @@ export class SurfaceManager implements SessionSurface {
     }
   }
 
-  /** Monotonic count of folded positional replacements. */
+  /** Monotonic count of folded positional replacements and surface rewinds. */
   get replaceGeneration(): number {
     this._assertProjections()
     if (this._lastProcessedSeq < this.baseSeq + this.log.length - 1) this._processDelta()
     return this._state.replaceGeneration
   }
 
-  /** Monotonic count of committed changes to existing model-visible content. */
+  /** Monotonic count of committed changes to existing model-visible content, including rewinds. */
   get contentGeneration(): number {
     this._assertProjections()
     if (this._lastProcessedSeq < this.baseSeq + this.log.length - 1) this._processDelta()
@@ -414,6 +550,7 @@ export class SurfaceManager implements SessionSurface {
   /** Fold events appended since the previous access. */
   private _processDelta(): void {
     const tailSeq = this.baseSeq + this.log.length - 1
+    const rewindHistory = this.rewindHistory()
     for (let seq = this._lastProcessedSeq + 1; seq <= tailSeq; seq++) {
       const index = seq - this.baseSeq
       // oxlint-disable-next-line typescript/no-non-null-assertion -- bounded by the loop condition
@@ -422,10 +559,21 @@ export class SurfaceManager implements SessionSurface {
       if (pending?.event === event && pending.expectedSeq === seq) {
         applySurfacePlan(this._state, pending.plan)
       } else {
-        applySurfaceEvent(this._state, event, SessionSeq(seq), this.log, this.baseSeq, this.projections)
+        applySurfaceEvent(this._state, event, SessionSeq(seq), this.log, this.baseSeq, this.projections, rewindHistory)
       }
       if (pending !== undefined && pending.expectedSeq <= seq) this._pendingPlan = undefined
       this._lastProcessedSeq = SessionSeq(seq)
+    }
+  }
+
+  /** Resolve one rewind target from the complete committed log and an optional candidate batch. */
+  private rewindHistory(candidates?: readonly SessionEvent[]): SurfaceRewindHistory {
+    return (throughSeq) => {
+      if (this.baseSeq !== 0) {
+        throw new Error('surface rewind requires a surface fold over the complete session log')
+      }
+      const folded = foldSurfaceRange(this.log, throughSeq, this.projections, SessionLogOffset(0), candidates)
+      return snapshotSurfaceState(folded.state)
     }
   }
 

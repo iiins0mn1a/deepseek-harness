@@ -179,6 +179,20 @@ export interface Session {
   ): SessionEvent<T>
 
   /**
+   * Append one `session/surface-rewind` event that makes the surface recorded
+   * after `throughSeq` current again. The event is log-only and produces no
+   * model message. The fold restores surface membership and message-projection
+   * state as of `throughSeq`; later events stay in the log.
+   * This is a thin wrapper over `append`: it accepts only an earlier existing
+   * sequence and rejects the append while a turn or compaction is open.
+   * @param throughSeq - earlier event sequence whose historical surface becomes current.
+   * @returns the committed surface-rewind event.
+   * @throws when `throughSeq` does not name an earlier event, the log has an
+   *   open turn or compaction, or the historical surface cannot be restored.
+   */
+  rewindSurface(throughSeq: SessionSeq): SessionEvent<'session/surface-rewind'>
+
+  /**
    * The {@link EpochHeader} in force after the log's last header event — the
    * header the NEXT request will be compared against — or undefined before
    * the first `request/header` snapshot. The Session implementation maintains
@@ -212,7 +226,7 @@ export interface Session {
    * {@link deriveEventMessage}, with logged message projections applied
    * without changing node membership or message identity.
    *
-   * CACHED: pure tail growth costs O(new nodes); a replacement or message projection
+   * CACHED: pure tail growth costs O(new nodes); a replacement, surface rewind, or message projection
    * ({@link SessionSurface.contentGeneration}) rebuilds. The returned array is
    * a fresh snapshot per call (later appends never grow an array a caller
    * already holds); the `Message` objects in it are SHARED and **deep-frozen**.

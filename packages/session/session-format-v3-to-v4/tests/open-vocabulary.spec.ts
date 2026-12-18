@@ -45,4 +45,14 @@ describe('known V4 event interpretation', () => {
     const input = artifact([{ type: 'external/event', data: null, ignorable: true }])
     expect(() => restoreReleasedV4Artifact({ ...input, events: [{ ...input.events[0]!, seq: 3 }] }, new Set())).toThrow(/not dense/)
   })
+
+  it('refuses a required surface rewind when the reader vocabulary predates it', () => {
+    const input = artifact([
+      { type: 'turn/start', data: { turn: 1 } },
+      { type: 'turn/end', data: { turn: 1 } },
+      { type: 'session/surface-rewind', data: { throughSeq: 0 } },
+    ])
+    expect(() => restoreReleasedV4Artifact(input, new Set(['turn/start', 'turn/end'])))
+      .toThrow('unknown event type "session/surface-rewind"')
+  })
 })
